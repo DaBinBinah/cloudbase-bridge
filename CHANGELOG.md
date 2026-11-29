@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## Unreleased
+
+- Return HTTP 429 rather than 502 when `aiProxy` reports a model 429 or a named quota, concurrency or rate limit. This plugin fix needs no cloud function redeployment.
+
 ## [0.2.12] - 2026-11-28
 
 - Magpie can now offer model-specific thinking levels from `aiProxy`. DSH **Off** explicitly disables thinking; **High** requests it. Disabling the level selector in Magpie instead leaves thinking up to the model.

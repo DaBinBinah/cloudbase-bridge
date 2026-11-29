@@ -112,20 +112,18 @@ completion inside one function invocation. Very long outputs may still hit
 the 120 s ceiling; use a faster model (`deepseek-v4.1-flash`) or trim
 context.
 
-## 6. Quota / concurrency (HTTP 429: `EXCEED_TOKEN_QUOTA_LIMIT`, `EXCEED_CONCURRENT_REQUEST_LIMIT`, `FUNCTIONS_EXCEED_RESOURCE_LIMIT`)
+## 6. Quota / concurrency (HTTP 429)
 
 **Meaning.**
 - `EXCEED_TOKEN_QUOTA_LIMIT` — the AI quota is exhausted (gift pack used up
   or expired — the growth-plan grant lasts 6 months — or you're now billing
   an empty Token Credits pack).
-- The concurrency codes — too many simultaneous function/model calls.
+- `EXCEED_CONCURRENT_REQUEST_LIMIT` — too many simultaneous requests. This is not a token balance or timeout error.
+- If `aiProxy` reports only `The model call failed (429)`, the SDK hasn't identified the limit. Plugin 0.2.12 can misreport this as HTTP 502. In CloudBase logs, find the model trace for the failed invocation time and model, then match its **model requestId** to the `accesslog` entry to read `code`. The function request ID is separate.
 
 **Fix.**
-- Buy/renew the Token resource pack (or re-check the growth-plan activity
-  terms), or switch to a model you still have quota for.
-- Lower `magpie.maxConcurrency` for the provider (the plugin suggests 4) in
-  its Magpie settings, or throttle your agents.
-- 429 tells Magpie's failover to try your next account/model automatically.
+- For a confirmed quota error, check the billed plan and its balance. A bare 429 is not evidence that you need to buy tokens.
+- For a concurrency error, set the CloudBase account's concurrency to **1** in Magpie so requests wait their turn. If multiple gateways or clients use the same environment, their in-flight calls still add up; one gateway's queue cannot serialize the others.
 
 ## 7. `INVALID_FUNCTION_JSON` / `INVALID_FUNCTION_RESPONSE` (HTTP 502)
 

@@ -490,17 +490,26 @@ test("aiProxy error envelopes map by code", async () => {
     [{ code: "AI_MODEL_NOT_SUPPORTED", message: "nope" }, 404],
     [{ code: "AI_CHANNEL_NOT_ALLOWED", message: "nope" }, 403],
     [{ code: "EXCEED_TOKEN_QUOTA_LIMIT", message: "nope" }, 429],
+    [{ code: "EXCEED_QUOTA", message: "quota exceeded" }, 429],
+    [{ code: "EXCEED_CONCURRENT_REQUEST_LIMIT", message: "busy" }, 429],
+    [{ code: "FUNCTIONS_EXCEED_RESOURCE_LIMIT", message: "busy" }, 429],
+    [{ code: "EXCEED_RATE_LIMIT", message: "too frequent" }, 429],
+    [{ code: "429", message: "The model call failed (429)." }, 429],
+    [{ code: 429, message: "The model call failed (429)." }, 429],
     [{ code: "TCB_ENV_MISSING", message: "no TCB_ENV" }, 502],
     [{ code: "UPSTREAM_ERROR", message: "boom" }, 502],
+    [{ code: "OTHER_ERROR", message: "err 429 while parsing" }, 502],
   ];
   for (const [envelope, expectedStatus] of cases) {
-    const gw = mockGateway(async () => new Response(JSON.stringify({ error: envelope }), { status: 200 }));
+    const gw = mockGateway(async () => new Response(JSON.stringify({ error: { ...envelope, requestId: "req-model" } }), { status: 200 }));
     try {
       const doFetch = await loaderFetch(hooks);
       const res = await doFetch(chatBody());
       assert.equal(res.status, expectedStatus, `${envelope.code} -> ${expectedStatus}`);
       const payload = await res.json();
-      assert.equal(payload.error.code, envelope.code);
+      assert.equal(payload.error.code, String(envelope.code));
+      assert.equal(payload.error.requestId, "req-model");
+      if (expectedStatus === 429) assert.equal(payload.error.type, "rate_limit_error");
     } finally {
       gw.restore();
     }
