@@ -45,6 +45,44 @@ test("slow chat gets a transport timeout, not a model parameter", async () => {
   assert.doesNotMatch(result.error.message, /internal detail/);
 });
 
+test("only a length-truncated reasoning-only DeepSeek response gets one direct-answer attempt", async () => {
+  const source = readFileSync(require.resolve("../cloudfunctions/aiProxy/index.js"), "utf8");
+  const tool = { id: "1", type: "function", function: { name: "lookup", arguments: "{}" } };
+  for (const [options, expected] of [
+    [{}, 2], [{ secondEmpty: true }, 2], [{ text: "partial" }, 1], [{ tool }, 1],
+    [{ finish: "stop" }, 1], [{ thinking: "" }, 1], [{ optOut: true }, 1],
+    [{ model: "hy4" }, 1], [{ effort: "none" }, 1],
+  ]) {
+    const calls = [];
+    const sdkModel = { generateText(input) {
+      calls.push(input);
+      const first = calls.length === 1 || options.secondEmpty;
+      const text = first ? options.text ?? "" : "answer";
+      const msg = { role: "assistant", content: text, ...(first && { reasoning_content: options.thinking ?? "private" }),
+        ...(options.tool && { tool_calls: [options.tool] }) };
+      return { text, rawResponses: [{ choices: [{ message: msg, finish_reason: first ? options.finish ?? "length" : "stop" }] }],
+        usage: { prompt_tokens: 5, completion_tokens: 10, total_tokens: 15 } };
+    } };
+    const handler = {};
+    runInNewContext(source, { exports: handler, process: { env: { TCB_ENV: "test-env",
+      AI_PROXY_REASONING_RECOVERY: options.optOut ? "off" : undefined } },
+      require: () => ({ init: () => ({ ai: () => ({ createModel: () => sdkModel }) }) }) });
+    const event = { model: options.model ?? "deepseek-v4.1-flash-1017", reasoning_effort: options.effort ?? "high",
+      messages: [{ role: "user", content: "hello" }], maxTokens: 10 };
+    const completion = await handler.main(event);
+    assert.equal(calls.length, expected);
+    assert.equal(completion.usage.total_tokens, expected * 15);
+    if (expected === 2) {
+      assert.equal(calls[1].thinking.type, "disabled");
+      assert.ok(!("reasoning_effort" in calls[1]));
+      assert.equal(calls[1].max_tokens, 10);
+      assert.equal(calls[1].messages.length, 1);
+      assert.equal(calls[1].messages[0].content, "hello");
+      if (!options.secondEmpty) assert.equal(completion.choices[0].message.content, "answer");
+    }
+  }
+});
+
 test("each advertised effort reaches generateText; omitted controls leave the SDK defaults intact", () => {
   const { reasoningLevels } = _internal.pingResult();
   function sdkInput(model, options) {

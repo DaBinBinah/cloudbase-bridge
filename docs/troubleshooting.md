@@ -97,6 +97,12 @@ wrong-type API Key (`PERMISSION_DENIED`), or an intercepted call
 ## 5. Timeouts
 
 **Which timeout fired?**
+- A Magpie `502` saying the **whole output was spent on reasoning** is not a
+  timeout. From `aiProxy` 1.3.2, a DeepSeek `length` reply with only reasoning
+  (no answer or tool calls) gets one more attempt with thinking disabled.
+  This is a second billable model call with the original per-call token cap;
+  usage on success includes both. Set `AI_PROXY_REASONING_RECOVERY=off` to
+  require the original reasoning mode or a strict single-call budget.
 - `ESOCKETTIMEDOUT` (HTTP 502) at roughly 15 s in `aiProxy` logs — older
   chat functions use the Node SDK's default socket timeout. Redeploy the
   matching chat-only or unified `aiProxy` with version 1.3.1 or later;
