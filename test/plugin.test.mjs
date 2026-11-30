@@ -494,6 +494,8 @@ test("aiProxy error envelopes map by code", async () => {
     [{ code: "EXCEED_CONCURRENT_REQUEST_LIMIT", message: "busy" }, 429],
     [{ code: "FUNCTIONS_EXCEED_RESOURCE_LIMIT", message: "busy" }, 429],
     [{ code: "EXCEED_RATE_LIMIT", message: "too frequent" }, 429],
+    [{ code: "RATE_LIMITED", message: "busy" }, 429],
+    [{ code: "TOO_MANY_REQUESTS", message: "busy" }, 429],
     [{ code: "429", message: "The model call failed (429)." }, 429],
     [{ code: 429, message: "The model call failed (429)." }, 429],
     [{ code: "TCB_ENV_MISSING", message: "no TCB_ENV" }, 502],
@@ -501,7 +503,7 @@ test("aiProxy error envelopes map by code", async () => {
     [{ code: "OTHER_ERROR", message: "err 429 while parsing" }, 502],
   ];
   for (const [envelope, expectedStatus] of cases) {
-    const gw = mockGateway(async () => new Response(JSON.stringify({ error: { ...envelope, requestId: "req-model" } }), { status: 200 }));
+    const gw = mockGateway(async () => new Response(JSON.stringify({ error: { ...envelope, requestId: "req-model" } }), { status: 200, headers: { "Retry-After": "0" } }));
     try {
       const doFetch = await loaderFetch(hooks);
       const res = await doFetch(chatBody());
@@ -1099,5 +1101,70 @@ test("nothing in logs or error payloads contains the API key or message content"
     assert.ok(!logged.includes("SECRET-CONVERSATION-CONTENT"), "logs must not contain conversation content");
   } finally {
     gw.restore();
+  }
+});
+
+test("concurrency queue serializes concurrent requests to the same CloudBase account by default", async () => {
+  const { hooks } = await makePlugin({ envId: "env-queue-test", rateLimitBaseDelayMs: 5 });
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const gw = mockGateway(async () => {
+    inFlight += 1;
+    peakInFlight = Math.max(peakInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 30));
+    inFlight -= 1;
+    return new Response(JSON.stringify(aiProxyCompletion("ok")), { status: 200 });
+  });
+  try {
+    const doFetch = await loaderFetch(hooks, fakeAuth({ envId: "env-queue-test" }));
+    const [r1, r2, r3] = await Promise.all([doFetch(chatBody()), doFetch(chatBody()), doFetch(chatBody())]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r3.status, 200);
+    assert.equal(peakInFlight, 1, "default maxConcurrency=1 must serialize overlapping calls");
+  } finally {
+    gw.restore();
+  }
+});
+
+test("transient 429 rate limits retry with backoff while permanent quota exhaustion fails fast", async () => {
+  const { hooks } = await makePlugin({ envId: "env-retry-test", rateLimitMaxRetries: 2, rateLimitBaseDelayMs: 10 });
+  let attempts = 0;
+  const gw1 = mockGateway(async () => {
+    attempts += 1;
+    if (attempts <= 2) {
+      return new Response(
+        JSON.stringify({ error: { code: "UPSTREAM_ERROR", message: "The model call failed (429)." } }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify(aiProxyCompletion("recovered")), { status: 200 });
+  });
+  try {
+    const doFetch = await loaderFetch(hooks, fakeAuth({ envId: "env-retry-test" }));
+    const res = await doFetch(chatBody());
+    assert.equal(res.status, 200);
+    assert.equal(attempts, 3, "should retry twice on transient 429 and succeed on 3rd attempt");
+    const json = await res.json();
+    assert.equal(json.choices[0].message.content, "recovered");
+  } finally {
+    gw1.restore();
+  }
+
+  let quotaAttempts = 0;
+  const gw2 = mockGateway(async () => {
+    quotaAttempts += 1;
+    return new Response(
+      JSON.stringify({ error: { code: "EXCEED_TOKEN_QUOTA_LIMIT", message: "quota exhausted" } }),
+      { status: 200 },
+    );
+  });
+  try {
+    const doFetch = await loaderFetch(hooks, fakeAuth({ envId: "env-retry-test" }));
+    const res = await doFetch(chatBody());
+    assert.equal(res.status, 429);
+    assert.equal(quotaAttempts, 1, "permanent quota exhaustion must not be retried");
+  } finally {
+    gw2.restore();
   }
 });

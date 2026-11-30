@@ -75,6 +75,9 @@ interface AccountConfig {
     functionName: string;
     region: "cn" | "intl";
     timeoutMs: number;
+    maxConcurrency: number;
+    rateLimitMaxRetries: number;
+    rateLimitBaseDelayMs: number;
     gatewayBaseUrl?: string;
 }
 interface PluginInput {
@@ -101,6 +104,9 @@ interface PluginOptions {
     image_inline_preview?: boolean;
     region?: "cn" | "intl";
     timeoutMs?: number;
+    maxConcurrency?: number;
+    rateLimitMaxRetries?: number;
+    rateLimitBaseDelayMs?: number;
     gatewayBaseUrl?: string;
 }
 interface ChatCompletionsBody {
