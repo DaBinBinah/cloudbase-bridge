@@ -1052,151 +1052,169 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
   const dshImage = isImage && isDshConversation(body.messages);
   const event = isImage ? imageEvent(body.messages, dshImage) : buildInvokeEvent(body, model);
   if (!event) return errorResponse(400, "Image generation expects one unambiguous, non-empty text-only user prompt in the current turn.", { code: "INVALID_IMAGE_PROMPT" });
-  const timeoutSignal = AbortSignal.timeout(cfg.timeoutMs);
-  const signal = combineSignals(init?.signal, timeoutSignal);
-  let functionName = cfg.functionName;
-  if (!isImage && (event.reasoning_effort != null || event.thinking != null)) {
-    try {
-      const ping = await invokePing(cfg, signal);
-      if (Array.isArray(ping.models) && !ping.models.includes(model)) {
-        return errorResponse(404, `Model ${model} is not allowed by ${functionName}.`, { code: "MODEL_NOT_ALLOWED" });
-      }
-      if (!reasoningLevels(ping, model).length) {
-        return errorResponse(400, `The deployed ${functionName} does not advertise reasoning controls for ${model}. Update the function or omit the reasoning option.`, { code: "REASONING_UNAVAILABLE" });
-      }
-    } catch (err) {
-      if (init?.signal?.aborted) throw init.signal.reason;
-      if (err instanceof PingHttpError) return err.response;
-      if (timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError")) {
-        return errorResponse(504, "Reasoning capability check timed out; no chat request was sent.", { code: "INVOKE_TIMEOUT" });
-      }
-      return errorResponse(502, "Could not check reasoning support; no chat request was sent.", { code: "REASONING_PROBE_FAILED" });
-    }
-  }
-  if (isImage) {
-    try {
-      const ping = await invokePing(cfg, signal);
-      if (isPlainObject(ping.capabilities) && ping.capabilities.generateImage === true) {
-        event.action = "generateImage";
-      } else {
-        functionName = IMAGE_FUNCTION;
-      }
-    } catch {
-      if (init?.signal?.aborted) throw init.signal.reason;
-      return errorResponse(502, `Image capability check failed for ${cfg.functionName}; no image request was sent.`, { code: "IMAGE_ROUTE_UNAVAILABLE" });
-    }
-  }
-  const payload = JSON.stringify(event);
-  // Measure real UTF-8 bytes: string .length counts UTF-16 code units and
-  // under-reports CJK content (each CJK char is typically 3 bytes but 1-2 units).
-  const payloadBytes = new TextEncoder().encode(payload).byteLength;
-  if (payloadBytes > DEFAULT_MAX_EVENT_BYTES) {
+
+  // Measure payload size before entering the queue so oversized requests fail
+  // immediately without occupying or waiting for a concurrency slot.
+  const preProbeBytes = new TextEncoder().encode(JSON.stringify(event)).byteLength;
+  if (preProbeBytes > DEFAULT_MAX_EVENT_BYTES) {
     return errorResponse(
       413,
-      `Conversation payload too large (${payloadBytes} bytes; limit ${DEFAULT_MAX_EVENT_BYTES} bytes). Trim the history and retry.`,
+      `Conversation payload too large (${preProbeBytes} bytes; limit ${DEFAULT_MAX_EVENT_BYTES} bytes). Trim the history and retry.`,
       { code: "PAYLOAD_TOO_LARGE" },
     );
   }
 
-  log("debug", `invoke ${functionName} model=${model} stream=${stream} bytes=${payloadBytes}`);
+  const queue = getAccountQueue(`${cfg.envId}:${cfg.functionName}`);
+  let functionName = cfg.functionName;
+  let functionResult: unknown;
+  let lastRequestId: string | undefined;
+  let timeoutSignal: AbortSignal | undefined;
 
-  const queue = getAccountQueue(`${cfg.envId}:${functionName}`);
-  const invokeOnce = async (): Promise<{ response?: Response; functionResult?: unknown; requestId?: string; retryable429?: { retryAfter: string | null; response: Response } }> => {
-    let upstream: Response;
-    try {
-      upstream = await fetch(invokeUrl(cfg, functionName), {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          "user-agent": USER_AGENT,
-          // The CloudBase API Key travels only in this request header, which is
-          // built here and never logged. Incoming gateway headers (which may
-          // carry it as well) are ignored, not echoed.
-          authorization: `Bearer ${cfg.apiKey}`,
-        },
-        body: payload,
-        signal,
-      });
-    } catch (error) {
-      if (init?.signal?.aborted) {
-        // The agent cancelled; propagate the abort so the gateway cleans up.
-        throw error;
+  try {
+    const outcome = await queue.run(cfg.maxConcurrency, init?.signal, async () => {
+      // Start the invocation timeout only after acquiring a concurrency slot so
+      // queued requests do not spend their timeout budget waiting in line.
+      timeoutSignal = AbortSignal.timeout(cfg.timeoutMs);
+      const signal = combineSignals(init?.signal, timeoutSignal);
+
+      if (!isImage && (event.reasoning_effort != null || event.thinking != null)) {
+        try {
+          const ping = await invokePing(cfg, signal);
+          if (Array.isArray(ping.models) && !ping.models.includes(model)) {
+            return { response: errorResponse(404, `Model ${model} is not allowed by ${functionName}.`, { code: "MODEL_NOT_ALLOWED" }) };
+          }
+          if (!reasoningLevels(ping, model).length) {
+            return { response: errorResponse(400, `The deployed ${functionName} does not advertise reasoning controls for ${model}. Update the function or omit the reasoning option.`, { code: "REASONING_UNAVAILABLE" }) };
+          }
+        } catch (err) {
+          if (init?.signal?.aborted) throw init.signal.reason;
+          if (err instanceof PingHttpError) return { response: err.response };
+          if (timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError")) {
+            return { response: errorResponse(504, "Reasoning capability check timed out; no chat request was sent.", { code: "INVOKE_TIMEOUT" }) };
+          }
+          return { response: errorResponse(502, "Could not check reasoning support; no chat request was sent.", { code: "REASONING_PROBE_FAILED" }) };
+        }
       }
-      if (timeoutSignal.aborted) {
-        log("warn", `invoke timeout after ${cfg.timeoutMs} ms (model=${model})`);
+      if (isImage) {
+        try {
+          const ping = await invokePing(cfg, signal);
+          if (isPlainObject(ping.capabilities) && ping.capabilities.generateImage === true) {
+            event.action = "generateImage";
+          } else {
+            functionName = IMAGE_FUNCTION;
+          }
+        } catch {
+          if (init?.signal?.aborted) throw init.signal.reason;
+          return { response: errorResponse(502, `Image capability check failed for ${cfg.functionName}; no image request was sent.`, { code: "IMAGE_ROUTE_UNAVAILABLE" }) };
+        }
+      }
+
+      const payload = JSON.stringify(event);
+      const payloadBytes = new TextEncoder().encode(payload).byteLength;
+      if (payloadBytes > DEFAULT_MAX_EVENT_BYTES) {
         return {
           response: errorResponse(
-            504,
-            `CloudBase function invocation timed out after ${Math.round(cfg.timeoutMs / 1000)} s. Check the ${functionName} timeout and options.timeoutMs.`,
-            { code: "INVOKE_TIMEOUT" },
+            413,
+            `Conversation payload too large (${payloadBytes} bytes; limit ${DEFAULT_MAX_EVENT_BYTES} bytes). Trim the history and retry.`,
+            { code: "PAYLOAD_TOO_LARGE" },
           ),
         };
       }
-      const reason = error instanceof Error ? truncate(error.message, 200) : "unknown network error";
-      log("error", `invoke network failure: ${reason}`);
-      return { response: errorResponse(502, `Could not reach the CloudBase gateway: ${reason}`, { code: "NETWORK_ERROR" }) };
-    }
 
-    const reqId = upstream.headers.get("x-request-id") ?? undefined;
-    if (!upstream.ok) {
-      const text = await upstream.text().catch(() => "");
-      const bodyObj = parseGatewayErrorBody(text);
-      const mapped = mapGatewayError(upstream.status, bodyObj, functionName);
-      log("warn", `invoke failed status=${upstream.status} code=${reqId ?? "-"}`);
-      const code = bodyObj.code ?? `HTTP_${upstream.status}`;
-      const message = bodyObj.message ?? text;
-      if (isTransientRateLimit(upstream.status, code, message)) {
-        return {
-          retryable429: {
-            retryAfter: upstream.headers.get("retry-after"),
-            response: mapped,
-          },
-        };
-      }
-      return { response: mapped };
-    }
+      log("debug", `invoke ${functionName} model=${model} stream=${stream} bytes=${payloadBytes}`);
 
-    const responseText = await upstream.text();
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(responseText);
-    } catch {
-      log("error", `${functionName} returned non-JSON body`);
-      return {
-        response: errorResponse(
-          502,
-          `${functionName} returned a non-JSON body. Check the deployed function.`,
-          { code: "INVALID_FUNCTION_JSON" },
-        ),
+      const invokeOnce = async (): Promise<{ response?: Response; functionResult?: unknown; requestId?: string; retryable429?: { retryAfter: string | null; response: Response } }> => {
+        let upstream: Response;
+        try {
+          upstream = await fetch(invokeUrl(cfg, functionName), {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json",
+              "user-agent": USER_AGENT,
+              // The CloudBase API Key travels only in this request header, which is
+              // built here and never logged. Incoming gateway headers (which may
+              // carry it as well) are ignored, not echoed.
+              authorization: `Bearer ${cfg.apiKey}`,
+            },
+            body: payload,
+            signal,
+          });
+        } catch (error) {
+          if (init?.signal?.aborted) {
+            // The agent cancelled; propagate the abort so the gateway cleans up.
+            throw error;
+          }
+          if (timeoutSignal?.aborted) {
+            log("warn", `invoke timeout after ${cfg.timeoutMs} ms (model=${model})`);
+            return {
+              response: errorResponse(
+                504,
+                `CloudBase function invocation timed out after ${Math.round(cfg.timeoutMs / 1000)} s. Check the ${functionName} timeout and options.timeoutMs.`,
+                { code: "INVOKE_TIMEOUT" },
+              ),
+            };
+          }
+          const reason = error instanceof Error ? truncate(error.message, 200) : "unknown network error";
+          log("error", `invoke network failure: ${reason}`);
+          return { response: errorResponse(502, `Could not reach the CloudBase gateway: ${reason}`, { code: "NETWORK_ERROR" }) };
+        }
+
+        const reqId = upstream.headers.get("x-request-id") ?? undefined;
+        if (!upstream.ok) {
+          const text = await upstream.text().catch(() => "");
+          const bodyObj = parseGatewayErrorBody(text);
+          const mapped = mapGatewayError(upstream.status, bodyObj, functionName);
+          log("warn", `invoke failed status=${upstream.status} code=${reqId ?? "-"}`);
+          const code = bodyObj.code ?? `HTTP_${upstream.status}`;
+          const message = bodyObj.message ?? text;
+          if (isTransientRateLimit(upstream.status, code, message)) {
+            return {
+              retryable429: {
+                retryAfter: upstream.headers.get("retry-after"),
+                response: mapped,
+              },
+            };
+          }
+          return { response: mapped };
+        }
+
+        const responseText = await upstream.text();
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(responseText);
+        } catch {
+          log("error", `${functionName} returned non-JSON body`);
+          return {
+            response: errorResponse(
+              502,
+              `${functionName} returned a non-JSON body. Check the deployed function.`,
+              { code: "INVALID_FUNCTION_JSON" },
+            ),
+          };
+        }
+
+        // aiProxy error envelope (it always reports failures inside HTTP 200).
+        if (isPlainObject(parsed) && isPlainObject(parsed.error)) {
+          const errObj = parsed.error as Json;
+          const mapped = mapFunctionError(errObj, reqId);
+          const errCode = typeof errObj.code === "string" ? errObj.code : "unknown";
+          const errMsg = typeof errObj.message === "string" ? errObj.message : "";
+          log("warn", `aiProxy error envelope: ${errCode}`);
+          if (isTransientRateLimit(mapped.status, errCode, errMsg)) {
+            return {
+              retryable429: {
+                retryAfter: upstream.headers.get("retry-after"),
+                response: mapped,
+              },
+            };
+          }
+          return { response: mapped };
+        }
+
+        return { functionResult: parsed, requestId: reqId };
       };
-    }
 
-    // aiProxy error envelope (it always reports failures inside HTTP 200).
-    if (isPlainObject(parsed) && isPlainObject(parsed.error)) {
-      const errObj = parsed.error as Json;
-      const mapped = mapFunctionError(errObj, reqId);
-      const errCode = typeof errObj.code === "string" ? errObj.code : "unknown";
-      const errMsg = typeof errObj.message === "string" ? errObj.message : "";
-      log("warn", `aiProxy error envelope: ${errCode}`);
-      if (isTransientRateLimit(mapped.status, errCode, errMsg)) {
-        return {
-          retryable429: {
-            retryAfter: upstream.headers.get("retry-after"),
-            response: mapped,
-          },
-        };
-      }
-      return { response: mapped };
-    }
-
-    return { functionResult: parsed, requestId: reqId };
-  };
-
-  let functionResult: unknown;
-  let lastRequestId: string | undefined;
-  try {
-    const outcome = await queue.run(cfg.maxConcurrency, signal, async () => {
       for (let attempt = 0; ; attempt += 1) {
         const res = await invokeOnce();
         if (!res.retryable429) return res;
@@ -1211,7 +1229,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
     lastRequestId = outcome.requestId;
   } catch (error) {
     if (init?.signal?.aborted) throw error;
-    if (timeoutSignal.aborted) {
+    if (timeoutSignal?.aborted) {
       log("warn", `invoke timeout after ${cfg.timeoutMs} ms (model=${model})`);
       return errorResponse(
         504,
