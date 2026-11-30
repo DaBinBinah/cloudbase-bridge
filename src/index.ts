@@ -1067,7 +1067,6 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
   const queue = getAccountQueue(`${cfg.envId}:${cfg.functionName}`);
   let functionName = cfg.functionName;
   let functionResult: unknown;
-  let lastRequestId: string | undefined;
   let timeoutSignal: AbortSignal | undefined;
 
   try {
@@ -1212,6 +1211,23 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           return { response: mapped };
         }
 
+        // Image function failure envelope ({ ok: false, code, message }).
+        if (isImage && isPlainObject(parsed) && parsed.ok === false) {
+          const mapped = mapFunctionError(parsed, reqId);
+          const errCode = typeof parsed.code === "string" ? parsed.code : "unknown";
+          const errMsg = typeof parsed.message === "string" ? parsed.message : "";
+          log("warn", `image function error envelope: ${errCode}`);
+          if (isTransientRateLimit(mapped.status, errCode, errMsg)) {
+            return {
+              retryable429: {
+                retryAfter: upstream.headers.get("retry-after"),
+                response: mapped,
+              },
+            };
+          }
+          return { response: mapped };
+        }
+
         return { functionResult: parsed, requestId: reqId };
       };
 
@@ -1226,7 +1242,6 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
     });
     if (outcome.response) return outcome.response;
     functionResult = outcome.functionResult;
-    lastRequestId = outcome.requestId;
   } catch (error) {
     if (init?.signal?.aborted) throw error;
     if (timeoutSignal?.aborted) {
@@ -1240,9 +1255,6 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
     throw error;
   }
 
-  if (isImage && isPlainObject(functionResult) && functionResult.ok === false) {
-    return mapFunctionError(functionResult, lastRequestId);
-  }
   const completion = isImage ? imageCompletion(functionResult, dshImage || this.inlineImageEnabled()) : normalizeCompletion(functionResult);
   if (!completion) {
     log("error", `${functionName} returned an unexpected response`);

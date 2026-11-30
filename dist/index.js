@@ -846,7 +846,6 @@ async function bridgeFetch(input, init) {
     const queue = getAccountQueue(`${cfg.envId}:${cfg.functionName}`);
     let functionName = cfg.functionName;
     let functionResult;
-    let lastRequestId;
     let timeoutSignal;
     try {
         const outcome = await queue.run(cfg.maxConcurrency, init?.signal, async () => {
@@ -978,6 +977,22 @@ async function bridgeFetch(input, init) {
                     }
                     return { response: mapped };
                 }
+                // Image function failure envelope ({ ok: false, code, message }).
+                if (isImage && isPlainObject(parsed) && parsed.ok === false) {
+                    const mapped = mapFunctionError(parsed, reqId);
+                    const errCode = typeof parsed.code === "string" ? parsed.code : "unknown";
+                    const errMsg = typeof parsed.message === "string" ? parsed.message : "";
+                    log("warn", `image function error envelope: ${errCode}`);
+                    if (isTransientRateLimit(mapped.status, errCode, errMsg)) {
+                        return {
+                            retryable429: {
+                                retryAfter: upstream.headers.get("retry-after"),
+                                response: mapped,
+                            },
+                        };
+                    }
+                    return { response: mapped };
+                }
                 return { functionResult: parsed, requestId: reqId };
             };
             for (let attempt = 0;; attempt += 1) {
@@ -994,7 +1009,6 @@ async function bridgeFetch(input, init) {
         if (outcome.response)
             return outcome.response;
         functionResult = outcome.functionResult;
-        lastRequestId = outcome.requestId;
     }
     catch (error) {
         if (init?.signal?.aborted)
@@ -1004,9 +1018,6 @@ async function bridgeFetch(input, init) {
             return errorResponse(504, `CloudBase function invocation timed out after ${Math.round(cfg.timeoutMs / 1000)} s. Check the ${functionName} timeout and options.timeoutMs.`, { code: "INVOKE_TIMEOUT" });
         }
         throw error;
-    }
-    if (isImage && isPlainObject(functionResult) && functionResult.ok === false) {
-        return mapFunctionError(functionResult, lastRequestId);
     }
     const completion = isImage ? imageCompletion(functionResult, dshImage || this.inlineImageEnabled()) : normalizeCompletion(functionResult);
     if (!completion) {
