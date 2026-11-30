@@ -675,10 +675,6 @@ async function callModel(params, requestId) {
       const recovered = await recoveryModel.generateText({ ...direct, thinking: { type: "disabled" } });
       if (recovered?.error) return failureEnvelope(recovered.error, requestId);
       const answer = buildChatCompletion(recovered, params.model, requestId, params.messages.length);
-      const recoveredMessage = answer.choices[0].message;
-      if (recoveredMessage.tool_calls && !recoveredMessage.reasoning_content) {
-        recoveredMessage.reasoning_content = message.reasoning_content;
-      }
       for (const key of Object.keys(answer.usage)) answer.usage[key] += completion.usage[key];
       return { completion: answer };
     }

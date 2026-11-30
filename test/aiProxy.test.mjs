@@ -82,7 +82,7 @@ test("only a length-truncated reasoning-only DeepSeek response gets one direct-a
       if (options.recoveredTool) {
         const message = completion.choices[0].message;
         assert.equal(message.tool_calls[0].id, tool.id);
-        assert.equal(message.reasoning_content, "private");
+        assert.ok(!("reasoning_content" in message));
         assert.equal(completion.choices[0].finish_reason, "tool_calls");
       }
     }
