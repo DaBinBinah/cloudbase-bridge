@@ -759,15 +759,20 @@ class ConcurrencyQueue {
                 this.waiters.push(waiter);
             });
         }
-        this.active += 1;
+        else {
+            this.active += 1;
+        }
         try {
             return await task();
         }
         finally {
-            this.active -= 1;
             const next = this.waiters.shift();
-            if (next)
+            if (next) {
                 next.grant();
+            }
+            else {
+                this.active -= 1;
+            }
         }
     }
 }

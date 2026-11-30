@@ -961,14 +961,18 @@ class ConcurrencyQueue {
         signal?.addEventListener("abort", onAbort, { once: true });
         this.waiters.push(waiter);
       });
+    } else {
+      this.active += 1;
     }
-    this.active += 1;
     try {
       return await task();
     } finally {
-      this.active -= 1;
       const next = this.waiters.shift();
-      if (next) next.grant();
+      if (next) {
+        next.grant();
+      } else {
+        this.active -= 1;
+      }
     }
   }
 }
