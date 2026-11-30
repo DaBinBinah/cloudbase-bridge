@@ -49,7 +49,7 @@ test("only a length-truncated reasoning-only DeepSeek response gets one direct-a
   const source = readFileSync(require.resolve("../cloudfunctions/aiProxy/index.js"), "utf8");
   const tool = { id: "1", type: "function", function: { name: "lookup", arguments: "{}" } };
   for (const [options, expected] of [
-    [{}, 2], [{ secondEmpty: true }, 2], [{ text: "partial" }, 1], [{ tool }, 1],
+    [{}, 2], [{ secondEmpty: true }, 2], [{ recoveredTool: true }, 2], [{ text: "partial" }, 1], [{ tool }, 1],
     [{ finish: "stop" }, 1], [{ thinking: "" }, 1], [{ optOut: true }, 1],
     [{ model: "hy4" }, 1], [{ effort: "none" }, 1],
   ]) {
@@ -59,7 +59,7 @@ test("only a length-truncated reasoning-only DeepSeek response gets one direct-a
       const first = calls.length === 1 || options.secondEmpty;
       const text = first ? options.text ?? "" : "answer";
       const msg = { role: "assistant", content: text, ...(first && { reasoning_content: options.thinking ?? "private" }),
-        ...(options.tool && { tool_calls: [options.tool] }) };
+        ...(options.tool && { tool_calls: [options.tool] }), ...(!first && options.recoveredTool && { tool_calls: [tool] }) };
       return { text, rawResponses: [{ choices: [{ message: msg, finish_reason: first ? options.finish ?? "length" : "stop" }] }],
         usage: { prompt_tokens: 5, completion_tokens: 10, total_tokens: 15 } };
     } };
@@ -79,6 +79,12 @@ test("only a length-truncated reasoning-only DeepSeek response gets one direct-a
       assert.equal(calls[1].messages.length, 1);
       assert.equal(calls[1].messages[0].content, "hello");
       if (!options.secondEmpty) assert.equal(completion.choices[0].message.content, "answer");
+      if (options.recoveredTool) {
+        const message = completion.choices[0].message;
+        assert.equal(message.tool_calls[0].id, tool.id);
+        assert.equal(message.reasoning_content, "private");
+        assert.equal(completion.choices[0].finish_reason, "tool_calls");
+      }
     }
   }
 });
