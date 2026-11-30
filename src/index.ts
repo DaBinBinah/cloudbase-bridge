@@ -497,7 +497,7 @@ function mapFunctionError(
   err: Json,
   requestId?: string,
 ): Response {
-  const code = typeof err.code === "string" ? err.code : "UPSTREAM_ERROR";
+  const code = err.code === 429 ? "429" : typeof err.code === "string" ? err.code : "UPSTREAM_ERROR";
   const message = typeof err.message === "string" ? truncate(err.message, 400) : "aiProxy returned an error without a message.";
   const innerRequestId = typeof err.requestId === "string" ? err.requestId : requestId;
   switch (code) {
@@ -512,8 +512,11 @@ function mapFunctionError(
       return errorResponse(404, message, { code, requestId: innerRequestId });
     case "AI_CHANNEL_NOT_ALLOWED":
       return errorResponse(403, message, { code, requestId: innerRequestId });
+    case "429":
     case "EXCEED_TOKEN_QUOTA_LIMIT":
+    case "EXCEED_QUOTA":
     case "EXCEED_CONCURRENT_REQUEST_LIMIT":
+    case "FUNCTIONS_EXCEED_RESOURCE_LIMIT":
     case "EXCEED_RATE_LIMIT":
     case "RATE_LIMITED":
     case "TOO_MANY_REQUESTS":
