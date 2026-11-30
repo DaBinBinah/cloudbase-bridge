@@ -7,11 +7,43 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { runInNewContext } from "node:vm";
 
 const require = createRequire(import.meta.url);
 const aiProxy = require("../cloudfunctions/aiProxy/index.js");
 const { _internal } = aiProxy;
+
+test("slow chat gets a transport timeout, not a model parameter", async () => {
+  const configs = [], requests = [];
+  const model = { generateText(input) {
+    requests.push(input);
+    throw Object.assign(new Error("internal detail"), { code: "ESOCKETTIMEDOUT" });
+  } };
+  const handler = {};
+  runInNewContext(readFileSync(require.resolve("../cloudfunctions/aiProxy/index.js"), "utf8"), {
+    exports: handler, process: { env: { TCB_ENV: "test-env" } },
+    require(id) {
+      assert.equal(id, "@cloudbase/node-sdk");
+      return { init(config) {
+        configs.push(config);
+        return { ai: () => ({ createModel: () => model }) };
+      } };
+    },
+  });
+  const tools = [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }];
+  const messages = [{ role: "user", content: "hello" }];
+  const result = await handler.main({ model: "hy4", messages, reasoning_effort: "high", tools });
+  assert.deepEqual(configs.map(config => ({ ...config })), [{ env: "test-env", timeout: 90_000 }]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].reasoning_effort, "high");
+  assert.equal(requests[0].tools[0].function.name, "lookup");
+  assert.equal(requests[0].messages[0].content, "hello");
+  assert.ok(!("timeout" in requests[0]));
+  assert.equal(result.error.code, "ESOCKETTIMEDOUT");
+  assert.doesNotMatch(result.error.message, /internal detail/);
+});
 
 test("each advertised effort reaches generateText; omitted controls leave the SDK defaults intact", () => {
   const { reasoningLevels } = _internal.pingResult();

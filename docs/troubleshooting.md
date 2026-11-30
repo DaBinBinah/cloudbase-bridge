@@ -97,6 +97,12 @@ wrong-type API Key (`PERMISSION_DENIED`), or an intercepted call
 ## 5. Timeouts
 
 **Which timeout fired?**
+- `ESOCKETTIMEDOUT` (HTTP 502) at roughly 15 s in `aiProxy` logs — older
+  chat functions use the Node SDK's default socket timeout. Redeploy the
+  matching chat-only or unified `aiProxy` with version 1.3.1 or later;
+  confirm with `{"action":"ping"}`. Chat now waits up to 90 s for upstream
+  socket activity. Increasing the function timeout alone or updating the
+  Magpie plugin does not change the SDK in an already deployed function.
 - Error code `INVOKE_TIMEOUT` (HTTP 504) — the **plugin** gave up waiting for
   the gateway (default 150 s). Raise the option `timeoutMs` — but first fix
   the function timeout, which is usually the real bottleneck.

@@ -89,7 +89,8 @@ const MAX_MODEL_ID_LENGTH = 64;
 const MAX_TOOLS = 128;
 const MAX_TOOL_CALLS_PER_MESSAGE = 64;
 const MAX_TOOL_NAME_LENGTH = 128;
-const AI_PROXY_VERSION = "1.3.0";
+const AI_PROXY_VERSION = "1.3.1";
+const CHAT_SDK_TIMEOUT_MS = 90_000;
 
 /** Group name for the managed model pool — required by the official
  * growth-plan notice ("createModel 的参数改为 cloudbase"). The concrete
@@ -641,7 +642,7 @@ function getApp() {
     missing.expose = true;
     throw missing;
   }
-  app = tcb.init({ env: envId });
+  app = tcb.init({ env: envId, timeout: CHAT_SDK_TIMEOUT_MS });
   return app;
 }
 
