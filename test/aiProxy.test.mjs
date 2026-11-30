@@ -7,11 +7,87 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { runInNewContext } from "node:vm";
 
 const require = createRequire(import.meta.url);
 const aiProxy = require("../cloudfunctions/aiProxy/index.js");
 const { _internal } = aiProxy;
+
+test("slow chat gets a transport timeout, not a model parameter", async () => {
+  const configs = [], requests = [];
+  const model = { generateText(input) {
+    requests.push(input);
+    throw Object.assign(new Error("internal detail"), { code: "ESOCKETTIMEDOUT" });
+  } };
+  const handler = {};
+  runInNewContext(readFileSync(require.resolve("../cloudfunctions/aiProxy/index.js"), "utf8"), {
+    exports: handler, process: { env: { TCB_ENV: "test-env" } },
+    require(id) {
+      assert.equal(id, "@cloudbase/node-sdk");
+      return { init(config) {
+        configs.push(config);
+        return { ai: () => ({ createModel: () => model }) };
+      } };
+    },
+  });
+  const tools = [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }];
+  const messages = [{ role: "user", content: "hello" }];
+  const result = await handler.main({ model: "hy4", messages, reasoning_effort: "high", tools });
+  assert.deepEqual(configs.map(config => ({ ...config })), [{ env: "test-env", timeout: 90_000 }]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].reasoning_effort, "high");
+  assert.equal(requests[0].tools[0].function.name, "lookup");
+  assert.equal(requests[0].messages[0].content, "hello");
+  assert.ok(!("timeout" in requests[0]));
+  assert.equal(result.error.code, "ESOCKETTIMEDOUT");
+  assert.doesNotMatch(result.error.message, /internal detail/);
+});
+
+test("only a length-truncated reasoning-only DeepSeek response gets one direct-answer attempt", async () => {
+  const source = readFileSync(require.resolve("../cloudfunctions/aiProxy/index.js"), "utf8");
+  const tool = { id: "1", type: "function", function: { name: "lookup", arguments: "{}" } };
+  for (const [options, expected] of [
+    [{}, 2], [{ secondEmpty: true }, 2], [{ recoveredTool: true }, 2], [{ text: "partial" }, 1], [{ tool }, 1],
+    [{ finish: "stop" }, 1], [{ thinking: "" }, 1], [{ optOut: true }, 1],
+    [{ model: "hy4" }, 1], [{ effort: "none" }, 1],
+  ]) {
+    const calls = [];
+    const sdkModel = { generateText(input) {
+      calls.push(input);
+      const first = calls.length === 1 || options.secondEmpty;
+      const text = first ? options.text ?? "" : "answer";
+      const msg = { role: "assistant", content: text, ...(first && { reasoning_content: options.thinking ?? "private" }),
+        ...(options.tool && { tool_calls: [options.tool] }), ...(!first && options.recoveredTool && { tool_calls: [tool] }) };
+      return { text, rawResponses: [{ choices: [{ message: msg, finish_reason: first ? options.finish ?? "length" : "stop" }] }],
+        usage: { prompt_tokens: 5, completion_tokens: 10, total_tokens: 15 } };
+    } };
+    const handler = {};
+    runInNewContext(source, { exports: handler, process: { env: { TCB_ENV: "test-env",
+      AI_PROXY_REASONING_RECOVERY: options.optOut ? "off" : undefined } },
+      require: () => ({ init: () => ({ ai: () => ({ createModel: () => sdkModel }) }) }) });
+    const event = { model: options.model ?? "deepseek-v4.1-flash-1017", reasoning_effort: options.effort ?? "high",
+      messages: [{ role: "user", content: "hello" }], maxTokens: 10 };
+    const completion = await handler.main(event);
+    assert.equal(calls.length, expected);
+    assert.equal(completion.usage.total_tokens, expected * 15);
+    if (expected === 2) {
+      assert.equal(calls[1].thinking.type, "disabled");
+      assert.ok(!("reasoning_effort" in calls[1]));
+      assert.equal(calls[1].max_tokens, 10);
+      assert.equal(calls[1].messages.length, 1);
+      assert.equal(calls[1].messages[0].content, "hello");
+      if (!options.secondEmpty) assert.equal(completion.choices[0].message.content, "answer");
+      if (options.recoveredTool) {
+        const message = completion.choices[0].message;
+        assert.equal(message.tool_calls[0].id, tool.id);
+        assert.ok(!("reasoning_content" in message));
+        assert.equal(completion.choices[0].finish_reason, "tool_calls");
+      }
+    }
+  }
+});
 
 test("each advertised effort reaches generateText; omitted controls leave the SDK defaults intact", () => {
   const { reasoningLevels } = _internal.pingResult();
