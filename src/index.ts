@@ -901,20 +901,34 @@ function isTransientRateLimit(status: number, code: string, message: string): bo
   return /\(429\)|rate.?limit|too many requests/i.test(message);
 }
 
-function parseRetryAfterMs(header: string | null): number | null {
-  if (!header) return null;
-  const secs = Number(header.trim());
-  if (Number.isFinite(secs) && secs >= 0) return Math.min(15_000, Math.round(secs * 1000));
-  const dateMs = Date.parse(header);
-  if (Number.isFinite(dateMs)) return Math.min(15_000, Math.max(0, dateMs - Date.now()));
-  return null;
+const MAX_INLINE_BACKOFF_MS = 15_000;
+
+function readRetryAfter(headers: Headers): { value: string; delayMs: number } | null {
+  const value = headers.get("retry-after")?.trim();
+  if (!value) return null;
+  if (/^\d+$/.test(value)) return { value, delayMs: Number(value) * 1000 };
+  if (!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*[ ,]/.test(value)) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? { value: new Date(time).toUTCString(), delayMs: Math.max(0, time - Date.now()) } : null;
 }
 
-function computeBackoffMs(attempt: number, baseDelayMs: number, retryAfterHeader: string | null): number {
-  const retryAfter = parseRetryAfterMs(retryAfterHeader);
-  if (retryAfter !== null) return retryAfter;
+function applyRetryAfter(response: Response, upstream: Response): number | null {
+  const hint = readRetryAfter(upstream.headers);
+  if (hint && response.status === 429) response.headers.set("retry-after", hint.value);
+  return hint?.delayMs ?? null;
+}
+
+function rateLimitResult(response: Response, upstream: Response, code: string, message: string) {
+  const retryAfterMs = applyRetryAfter(response, upstream);
+  if (isTransientRateLimit(upstream.ok ? response.status : upstream.status, code, message)) {
+    return { retryable429: { response, retryAfterMs } };
+  }
+  return { response };
+}
+
+function computeBackoffMs(attempt: number, baseDelayMs: number): number {
   if (baseDelayMs <= 0) return 0;
-  const raw = Math.min(15_000, baseDelayMs * Math.pow(2, attempt));
+  const raw = Math.min(MAX_INLINE_BACKOFF_MS, baseDelayMs * Math.pow(2, attempt));
   const jitter = 0.85 + Math.random() * 0.3;
   return Math.round(raw * jitter);
 }
@@ -1102,8 +1116,9 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           } else {
             functionName = IMAGE_FUNCTION;
           }
-        } catch {
+        } catch (err) {
           if (init?.signal?.aborted) throw init.signal.reason;
+          if (err instanceof PingHttpError && err.response.status === 429) return { response: err.response };
           return { response: errorResponse(502, `Image capability check failed for ${cfg.functionName}; no image request was sent.`, { code: "IMAGE_ROUTE_UNAVAILABLE" }) };
         }
       }
@@ -1122,7 +1137,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
 
       log("debug", `invoke ${functionName} model=${model} stream=${stream} bytes=${payloadBytes}`);
 
-      const invokeOnce = async (): Promise<{ response?: Response; functionResult?: unknown; requestId?: string; retryable429?: { retryAfter: string | null; response: Response } }> => {
+      const invokeOnce = async (): Promise<{ response?: Response; functionResult?: unknown; requestId?: string; retryable429?: { retryAfterMs: number | null; response: Response } }> => {
         let upstream: Response;
         try {
           upstream = await fetch(invokeUrl(cfg, functionName), {
@@ -1167,15 +1182,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           log("warn", `invoke failed status=${upstream.status} code=${reqId ?? "-"}`);
           const code = bodyObj.code ?? `HTTP_${upstream.status}`;
           const message = bodyObj.message ?? text;
-          if (isTransientRateLimit(upstream.status, code, message)) {
-            return {
-              retryable429: {
-                retryAfter: upstream.headers.get("retry-after"),
-                response: mapped,
-              },
-            };
-          }
-          return { response: mapped };
+          return rateLimitResult(mapped, upstream, code, message);
         }
 
         const responseText = await upstream.text();
@@ -1200,15 +1207,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           const errCode = typeof errObj.code === "string" ? errObj.code : "unknown";
           const errMsg = typeof errObj.message === "string" ? errObj.message : "";
           log("warn", `aiProxy error envelope: ${errCode}`);
-          if (isTransientRateLimit(mapped.status, errCode, errMsg)) {
-            return {
-              retryable429: {
-                retryAfter: upstream.headers.get("retry-after"),
-                response: mapped,
-              },
-            };
-          }
-          return { response: mapped };
+          return rateLimitResult(mapped, upstream, errCode, errMsg);
         }
 
         // Image function failure envelope ({ ok: false, code, message }).
@@ -1217,15 +1216,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           const errCode = typeof parsed.code === "string" ? parsed.code : "unknown";
           const errMsg = typeof parsed.message === "string" ? parsed.message : "";
           log("warn", `image function error envelope: ${errCode}`);
-          if (isTransientRateLimit(mapped.status, errCode, errMsg)) {
-            return {
-              retryable429: {
-                retryAfter: upstream.headers.get("retry-after"),
-                response: mapped,
-              },
-            };
-          }
-          return { response: mapped };
+          return rateLimitResult(mapped, upstream, errCode, errMsg);
         }
 
         return { functionResult: parsed, requestId: reqId };
@@ -1234,8 +1225,11 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
       for (let attempt = 0; ; attempt += 1) {
         const res = await invokeOnce();
         if (!res.retryable429) return res;
-        if (attempt >= cfg.rateLimitMaxRetries) return { response: res.retryable429.response };
-        const delayMs = computeBackoffMs(attempt, cfg.rateLimitBaseDelayMs, res.retryable429.retryAfter);
+        const { response, retryAfterMs } = res.retryable429;
+        if (attempt >= cfg.rateLimitMaxRetries || (retryAfterMs !== null && retryAfterMs > MAX_INLINE_BACKOFF_MS)) {
+          return { response };
+        }
+        const delayMs = retryAfterMs ?? computeBackoffMs(attempt, cfg.rateLimitBaseDelayMs);
         log("warn", `rate limited (429) for model=${model}, retrying attempt ${attempt + 1}/${cfg.rateLimitMaxRetries} in ${delayMs} ms`);
         await sleepAbortable(delayMs, signal);
       }
@@ -1310,7 +1304,9 @@ async function invokePing(cfg: AccountConfig, signal?: AbortSignal): Promise<Pin
   });
   if (!upstream.ok) {
     const body = parseGatewayErrorBody(await upstream.text().catch(() => ""));
-    throw new PingHttpError(mapGatewayError(upstream.status, body, cfg.functionName));
+    const mapped = mapGatewayError(upstream.status, body, cfg.functionName);
+    applyRetryAfter(mapped, upstream);
+    throw new PingHttpError(mapped);
   }
   const parsed: unknown = await upstream.json();
   if (!isPlainObject(parsed) || parsed.ok !== true) {

@@ -533,6 +533,53 @@ test("non-JSON and shapeless aiProxy replies become 502", async () => {
   }
 });
 
+test("long Retry-After reaches the client without an early retry or unrelated upstream headers", async () => {
+  const doFetch = await loaderFetch(await CloudbaseBridge({}, { image_generation: true, timeoutMs: 1000 }));
+  const date = new Date(Date.now() + 120_000).toUTCString();
+  const error = { code: "EXCEED_CONCURRENT_REQUEST_LIMIT", message: "busy", requestId: "limited" };
+  for (const [gateway, reply, model, status, hint] of [
+    [mockGateway, error, "hy3", 429, "60"],
+    [mockGateway, { error }, "hy3", 200, date],
+    [splitImageGateway, { ...error, ok: false }, IMAGE_MODEL, 200, "30"],
+  ]) {
+    const gw = gateway(async () => Response.json(reply, { status, headers: { "Retry-After": hint, "X-Upstream-Only": "private" } }));
+    try {
+      const res = await doFetch(chatBody({ model }));
+      assert.equal(gw.calls.length, 1);
+      assert.equal(res.status, 429);
+      assert.equal(res.headers.get("Retry-After"), hint);
+      assert.equal(res.headers.get("X-Upstream-Only"), null);
+      assert.equal((await res.json()).error.requestId, "limited");
+    } finally { gw.restore(); }
+  }
+});
+
+test("short retry hints respect the retry budget; malformed hints are not forwarded", async () => {
+  const doFetch = await loaderFetch(await CloudbaseBridge({}, { rateLimitMaxRetries: 1, rateLimitBaseDelayMs: 0 }));
+  for (const hint of ["0", "-1", "not-a-date"]) {
+    const gw = mockGateway(async () => Response.json({ message: "busy" }, { status: 429, headers: { "Retry-After": hint } }));
+    try {
+      const res = await doFetch(chatBody());
+      assert.equal(gw.calls.length, 2);
+      assert.equal(res.status, 429);
+      assert.equal(res.headers.get("Retry-After"), hint === "0" ? "0" : null);
+    } finally { gw.restore(); }
+  }
+});
+
+test("a rate-limited reasoning or image capability probe keeps Retry-After and sends no model request", async () => {
+  const doFetch = await loaderFetch(await CloudbaseBridge({}, { image_generation: true }));
+  for (const options of [{ model: "hy4", reasoning_effort: "high" }, { model: IMAGE_MODEL }]) {
+    const gw = mockGateway(async () => Response.json({ message: "busy" }, { status: 429, headers: { "Retry-After": "45" } }));
+    try {
+      const res = await doFetch(chatBody(options));
+      assert.deepEqual(gw.calls.map(c => JSON.parse(c.init.body).action), ["ping"]);
+      assert.equal(res.status, 429);
+      assert.equal(res.headers.get("Retry-After"), "45");
+    } finally { gw.restore(); }
+  }
+});
+
 test("unknown model ids are rejected locally with 404 (no cloud call)", async () => {
   const { hooks } = await makePlugin();
   const gw = mockGateway(async () => new Response("{}", { status: 200 }));
