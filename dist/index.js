@@ -798,13 +798,21 @@ class ConcurrencyQueue {
     }
 }
 const accountQueues = new Map();
-function getAccountQueue(key) {
+function getAccountQueue(cfg) {
+    const key = `${cfg.envId}:${invokeUrl(cfg)}`;
     let queue = accountQueues.get(key);
     if (!queue) {
         queue = new ConcurrencyQueue();
         accountQueues.set(key, queue);
     }
     return queue;
+}
+function recordDelay(queue, key, response, hint, attempt, baseMs) {
+    const delay = hint ?? computeBackoffMs(attempt, baseMs);
+    queue.hold(key, delay);
+    if (hint === null && delay > 0)
+        response.headers.set("retry-after", String(Math.ceil(delay / 1000)));
+    return delay;
 }
 /* ------------------------------------------------------------------ *
  * The bridge fetch (loader.fetch implementation).                    *
@@ -864,7 +872,7 @@ async function bridgeFetch(input, init) {
     if (preProbeBytes > DEFAULT_MAX_EVENT_BYTES) {
         return errorResponse(413, `Conversation payload too large (${preProbeBytes} bytes; limit ${DEFAULT_MAX_EVENT_BYTES} bytes). Trim the history and retry.`, { code: "PAYLOAD_TOO_LARGE" });
     }
-    const queue = getAccountQueue(`${cfg.envId}:${invokeUrl(cfg)}`);
+    const queue = getAccountQueue(cfg);
     let functionName = cfg.functionName;
     let functionResult;
     let timeoutSignal;
@@ -878,18 +886,6 @@ async function bridgeFetch(input, init) {
             const deadline = Date.now() + cfg.timeoutMs;
             timeoutSignal = AbortSignal.timeout(cfg.timeoutMs);
             const signal = combineSignals(init?.signal, timeoutSignal);
-            const recordDelay = (response, hint, attempt) => {
-                const delay = hint ?? computeBackoffMs(attempt, cfg.rateLimitBaseDelayMs);
-                queue.hold(model, delay);
-                if (hint === null && delay > 0)
-                    response.headers.set("retry-after", String(Math.ceil(delay / 1000)));
-                return delay;
-            };
-            const probeFailure = (err) => {
-                if (isTransientRateLimit(err.response, err.code))
-                    recordDelay(err.response, readRetryAfter(err.response.headers)?.delayMs ?? null, 0);
-                return { response: err.response };
-            };
             if (!isImage && (event.reasoning_effort != null || event.thinking != null)) {
                 try {
                     const ping = await invokePing(cfg, signal);
@@ -904,7 +900,7 @@ async function bridgeFetch(input, init) {
                     if (init?.signal?.aborted)
                         throw init.signal.reason;
                     if (err instanceof PingHttpError)
-                        return probeFailure(err);
+                        return { response: err.response };
                     if (timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError")) {
                         return { response: errorResponse(504, "Reasoning capability check timed out; no chat request was sent.", { code: "INVOKE_TIMEOUT" }) };
                     }
@@ -925,7 +921,7 @@ async function bridgeFetch(input, init) {
                     if (init?.signal?.aborted)
                         throw init.signal.reason;
                     if (err instanceof PingHttpError && err.response.status === 429)
-                        return probeFailure(err);
+                        return { response: err.response };
                     return { response: errorResponse(502, `Image capability check failed for ${cfg.functionName}; no image request was sent.`, { code: "IMAGE_ROUTE_UNAVAILABLE" }) };
                 }
             }
@@ -1014,7 +1010,7 @@ async function bridgeFetch(input, init) {
                 if (!res.retryable429)
                     return res;
                 const { response, retryAfterMs } = res.retryable429;
-                const delayMs = recordDelay(response, retryAfterMs, attempt);
+                const delayMs = recordDelay(queue, model, response, retryAfterMs, attempt, cfg.rateLimitBaseDelayMs);
                 if (attempt >= cfg.rateLimitMaxRetries || delayMs > MAX_INLINE_BACKOFF_MS || delayMs >= deadline - Date.now()) {
                     return { response };
                 }
@@ -1055,6 +1051,12 @@ function reasoningLevels(ping, model) {
     return Array.isArray(levels) ? levels.filter((l) => ["none", "low", "high", "max"].includes(l)) : [];
 }
 async function invokePing(cfg, signal) {
+    signal?.throwIfAborted();
+    const queue = getAccountQueue(cfg);
+    const key = "capability check";
+    const cooldown = queue.cooldown(key);
+    if (cooldown)
+        throw new PingHttpError(cooldown);
     const upstream = await fetch(invokeUrl(cfg), {
         method: "POST",
         headers: {
@@ -1066,13 +1068,20 @@ async function invokePing(cfg, signal) {
         body: JSON.stringify({ action: "ping" }),
         signal: combineSignals(signal, AbortSignal.timeout(15_000)),
     });
+    const fail = (mapped, code) => {
+        const hint = applyRetryAfter(mapped, upstream);
+        if (isTransientRateLimit(mapped, code))
+            recordDelay(queue, key, mapped, hint, 0, cfg.rateLimitBaseDelayMs);
+        throw new PingHttpError(mapped);
+    };
     if (!upstream.ok) {
         const body = parseGatewayErrorBody(await upstream.text().catch(() => ""));
-        const mapped = mapGatewayError(upstream.status, body, cfg.functionName);
-        applyRetryAfter(mapped, upstream);
-        throw new PingHttpError(mapped, body.code);
+        fail(mapGatewayError(upstream.status, body, cfg.functionName), body.code);
     }
     const parsed = await upstream.json();
+    if (isPlainObject(parsed) && isPlainObject(parsed.error)) {
+        fail(mapFunctionError(parsed.error, upstream.headers.get("x-request-id") ?? undefined), parsed.error.code);
+    }
     if (!isPlainObject(parsed) || parsed.ok !== true) {
         throw new Error("ping returned an unexpected body");
     }
@@ -1080,11 +1089,9 @@ async function invokePing(cfg, signal) {
 }
 class PingHttpError extends Error {
     response;
-    code;
-    constructor(response, code) {
+    constructor(response) {
         super(`ping failed with HTTP ${response.status}`);
         this.response = response;
-        this.code = code;
     }
 }
 /* ------------------------------------------------------------------ *

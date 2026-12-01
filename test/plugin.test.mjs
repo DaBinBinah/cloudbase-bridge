@@ -579,15 +579,22 @@ test("short retry hints respect the retry budget; malformed hints are not forwar
   }
 });
 
-test("a rate-limited reasoning or image capability probe keeps Retry-After and sends no model request", async () => {
-  const doFetch = await loaderFetch(await CloudbaseBridge({}, { image_generation: true }), fakeAuth({ envId: "env-probe-cooldown" }));
-  for (const options of [{ model: "hy4", reasoning_effort: "high" }, { model: IMAGE_MODEL }]) {
-    const gw = mockGateway(async () => Response.json({ message: "busy" }, { status: 429, headers: { "Retry-After": "45" } }));
+test("rate-limited capability probes share a cooldown across models and discovery without blocking plain chat", async () => {
+  const hooks = await CloudbaseBridge({}, { image_generation: true });
+  for (const status of [200, 429]) {
+    const auth = fakeAuth({ envId: `env-probe-cooldown-${status}` });
+    const doFetch = await loaderFetch(hooks, auth);
+    const gw = mockGateway(async (_url, init) => JSON.parse(init.body).action === "chat" ? Response.json(aiProxyCompletion()) :
+      Response.json({ error: { code: 429 } }, { status, headers: { "Retry-After": "45" } }));
     try {
-      const res = await doFetch(chatBody(options));
+      for (const options of [{ model: "hy4", reasoning_effort: "high" }, { model: IMAGE_MODEL }]) {
+        const res = await doFetch(chatBody(options));
+        assert.equal(res.status, 429);
+        assert.equal(res.headers.get("Retry-After"), "45");
+      }
+      await hooks.provider.models({ models: {} }, { auth });
       assert.deepEqual(gw.calls.map(c => JSON.parse(c.init.body).action), ["ping"]);
-      assert.equal(res.status, 429);
-      assert.equal(res.headers.get("Retry-After"), "45");
+      assert.equal((await doFetch(chatBody({ model: "hy4" }))).status, 200);
     } finally { gw.restore(); }
   }
 });
