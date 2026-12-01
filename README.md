@@ -128,7 +128,7 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 
 Errors come back as OpenAI-style `{ error: { message, code } }`, and the message usually says what happened. The common ones: `FUNCTIONS_NOT_FOUND` (function not deployed, or wrong environment), `AI_CHANNEL_NOT_ALLOWED` (the function must call the model via the Node SDK), `AI_MODEL_NOT_SUPPORTED` (model not available in your environment), 401 `PERMISSION_DENIED` (wrong or wrong-type API Key), timeouts, and `EXCEED_TOKEN_QUOTA_LIMIT` (quota spent or expired). Fixes for each are in [`docs/troubleshooting.md`](docs/troubleshooting.md).
 
-When an upstream `429` includes `Retry-After`, the bridge preserves the hint on the outgoing `429`. For example, if the upstream asks for 60 seconds, the bridge returns the limit and wait time to the client rather than retrying after only 15 seconds. Without a hint, transient limits still use the existing backoff. This does not increase the concurrency limit.
+Transient `429` responses use upstream `Retry-After` or, without it, local backoff. A 60-second hint is returned immediately; a client retry one second later gets a local `429` with about 59 seconds left, without another model call. Cooldowns apply to the same model and environment in one plugin process, not across Magpie instances. Local cooldown memory is bounded to 24 hours. The suggested concurrency for new accounts is `1`; this does not change the upstream limit. Users of 0.2.14 need only update the plugin.
 
 ## Known limitations
 

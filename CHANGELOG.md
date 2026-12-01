@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.15] - 2026-12-01
+
+- Preserve model HTTP 429 (including numeric codes) and its request ID. Do not retry quota exhaustion or unrelated errors.
+- Share a cooldown per endpoint, environment and model in each plugin process. Honor `Retry-After`; use local backoff when absent. Return longer waits immediately and recommend one concurrent request for new Magpie accounts. No cloud function update from 0.2.14.
+
 ## [0.2.14] - 2026-11-30
 
 - Ships `aiProxy` 1.3.2 in the npm package and the unified release ZIP. The chat SDK now waits up to 90 seconds. If DeepSeek spends its output budget entirely on reasoning, the function makes at most one additional billable request without thinking. Set `AI_PROXY_REASONING_RECOVERY=off` to disable that retry. Updating the plugin alone does not update a deployed function.
