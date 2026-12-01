@@ -89,7 +89,8 @@ const MAX_MODEL_ID_LENGTH = 64;
 const MAX_TOOLS = 128;
 const MAX_TOOL_CALLS_PER_MESSAGE = 64;
 const MAX_TOOL_NAME_LENGTH = 128;
-const AI_PROXY_VERSION = "1.3.0";
+const AI_PROXY_VERSION = "1.3.2";
+const CHAT_SDK_TIMEOUT_MS = 90_000;
 
 /** Group name for the managed model pool — required by the official
  * growth-plan notice ("createModel 的参数改为 cloudbase"). The concrete
@@ -586,7 +587,6 @@ function pingResult() {
  * ------------------------------------------------------------------ */
 
 let sdkModule = null;
-let app = null;
 /**
  * Map validated params to the generateText input. The SDK posts every
  * field it does not consume itself to the model's chat/completions
@@ -629,8 +629,7 @@ function loadSdk() {
   return sdkModule;
 }
 
-function getApp() {
-  if (app) return app;
+function createChatModel(timeout) {
   const tcb = loadSdk();
   const envId = process.env.TCB_ENV;
   if (!envId) {
@@ -641,17 +640,10 @@ function getApp() {
     missing.expose = true;
     throw missing;
   }
-  app = tcb.init({ env: envId });
-  return app;
-}
-
-function getChatModel() {
-  if (chatModel) return chatModel;
-  const ai = getApp().ai();
+  const ai = tcb.init({ env: envId, timeout }).ai();
   // Group "cloudbase" per the official growth-plan notice; the concrete id
   // (e.g. "hy3") is passed in the `model` field of generateText below.
-  chatModel = ai.createModel(AI_MODEL_GROUP);
-  return chatModel;
+  return ai.createModel(AI_MODEL_GROUP);
 }
 
 /**
@@ -663,11 +655,30 @@ async function callModel(params, requestId) {
     return exports._callModelOverride(params, requestId);
   }
   try {
-    const result = await getChatModel().generateText(buildGenerateInput(params));
+    const started = Date.now();
+    const model = chatModel ??= createChatModel(CHAT_SDK_TIMEOUT_MS);
+    const input = buildGenerateInput(params);
+    const result = await model.generateText(input);
     if (result && result.error) {
       return failureEnvelope(result.error, requestId);
     }
-    return { completion: buildChatCompletion(result, params.model, requestId, params.messages.length) };
+    const completion = buildChatCompletion(result, params.model, requestId, params.messages.length);
+    const { message, finish_reason } = completion.choices[0];
+    const remaining = Math.min(CHAT_SDK_TIMEOUT_MS, 110_000 - (Date.now() - started));
+    if (remaining >= 2000 && process.env.AI_PROXY_REASONING_RECOVERY !== "off" &&
+        REASONING_LEVELS.get(params.model) === DEEPSEEK_LEVELS && input.thinking?.type !== "disabled" &&
+        finish_reason === "length" && !message.content?.trim() && !message.tool_calls &&
+        message.reasoning_content?.trim()) {
+      // Only retry a completed, reasoning-only response. Never replay a tool call or a transport failure.
+      const { reasoning_effort, ...direct } = input;
+      const recoveryModel = remaining === CHAT_SDK_TIMEOUT_MS ? model : createChatModel(remaining);
+      const recovered = await recoveryModel.generateText({ ...direct, thinking: { type: "disabled" } });
+      if (recovered?.error) return failureEnvelope(recovered.error, requestId);
+      const answer = buildChatCompletion(recovered, params.model, requestId, params.messages.length);
+      for (const key of Object.keys(answer.usage)) answer.usage[key] += completion.usage[key];
+      return { completion: answer };
+    }
+    return { completion };
   } catch (err) {
     return failureEnvelope(err, requestId);
   }
