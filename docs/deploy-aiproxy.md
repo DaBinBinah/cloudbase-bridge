@@ -7,7 +7,7 @@ short version plus the checklist of things people commonly get wrong.
 
 ## TL;DR
 
-For chat **and** optional image generation, upload the [unified ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.12/aiProxy-unified-with-deps.zip) as an event function (`index.main`, Node.js 20, dependencies already bundled). A `ping` should advertise `reasoningLevels` and `capabilities.generateImage: true`; `{"action":"checkImage"}` tests the image SDK without generating.
+For chat **and** optional image generation, upload the [unified ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.15/aiProxy-unified-with-deps.zip) as an event function (`index.main`, Node.js 20, dependencies already bundled). A `ping` should advertise `reasoningLevels` and `capabilities.generateImage: true`; `{"action":"checkImage"}` tests the image SDK without generating.
 
 The CLI procedure below deploys **only chat and image input**. Do not run it over a unified deployment.
 
@@ -17,7 +17,7 @@ cp cloudbaserc.example.json cloudbaserc.json     # then set "envId"
 tcb login
 tcb fn deploy aiProxy --force                    # Event Function — no --httpFn
 tcb fn invoke aiProxy --params '{"action":"ping"}'
-# expect: {"ok":true,"service":"aiProxy","version":"1.3.0","env":"<your-env>","models":[...]}
+# expect: {"ok":true,"service":"aiProxy","version":"1.3.3","env":"<your-env>","models":[...]}
 ```
 
 ## Checklist
