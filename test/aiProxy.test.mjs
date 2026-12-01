@@ -50,7 +50,7 @@ test("only a length-truncated reasoning-only DeepSeek response gets one direct-a
   const tool = { id: "1", type: "function", function: { name: "lookup", arguments: "{}" } };
   for (const [options, expected] of [
     [{}, 2], [{ secondEmpty: true }, 2], [{ recoveredTool: true }, 2], [{ text: "partial" }, 1], [{ tool }, 1],
-    [{ finish: "stop" }, 1], [{ thinking: "" }, 1], [{ optOut: true }, 1],
+    [{ finish: "stop" }, 1], [{ thinking: "" }, 1], [{ optOut: true }, 1], [{ toolsRequested: true }, 1],
     [{ model: "hy4" }, 1], [{ effort: "none" }, 1], [{ recoveryError: "envelope" }, 2], [{ recoveryError: "throw" }, 2],
   ]) {
     const calls = [];
@@ -72,7 +72,8 @@ test("only a length-truncated reasoning-only DeepSeek response gets one direct-a
       AI_PROXY_REASONING_RECOVERY: options.optOut ? "off" : undefined } },
       require: () => ({ init: () => ({ ai: () => ({ createModel: () => sdkModel }) }) }) });
     const event = { model: options.model ?? "deepseek-v4.1-flash-1017", reasoning_effort: options.effort ?? "high",
-      messages: [{ role: "user", content: "hello" }], maxTokens: 10 };
+      messages: [{ role: "user", content: "hello" }], maxTokens: 10,
+      ...(options.toolsRequested && { tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }] }) };
     const completion = await handler.main(event);
     assert.equal(calls.length, expected);
     if (options.recoveryError) {
@@ -87,12 +88,12 @@ test("only a length-truncated reasoning-only DeepSeek response gets one direct-a
       assert.equal(calls[1].max_tokens, 10);
       assert.equal(calls[1].messages.length, 1);
       assert.equal(calls[1].messages[0].content, "hello");
-      if (!options.secondEmpty) assert.equal(completion.choices[0].message.content, "answer");
+      if (!options.secondEmpty && !options.recoveredTool) assert.equal(completion.choices[0].message.content, "answer");
       if (options.recoveredTool) {
         const message = completion.choices[0].message;
-        assert.equal(message.tool_calls[0].id, tool.id);
-        assert.ok(!("reasoning_content" in message));
-        assert.equal(completion.choices[0].finish_reason, "tool_calls");
+        assert.ok(!message.tool_calls);
+        assert.equal(message.reasoning_content, "private");
+        assert.equal(completion.choices[0].finish_reason, "length");
       }
     }
   }

@@ -667,7 +667,7 @@ async function callModel(params, requestId) {
     const remaining = Math.min(CHAT_SDK_TIMEOUT_MS, 110_000 - (Date.now() - started));
     if (remaining >= 2000 && process.env.AI_PROXY_REASONING_RECOVERY !== "off" &&
         REASONING_LEVELS.get(params.model) === DEEPSEEK_LEVELS && input.thinking?.type !== "disabled" &&
-        finish_reason === "length" && !message.content?.trim() && !message.tool_calls &&
+        !input.tools?.length && finish_reason === "length" && !message.content?.trim() && !message.tool_calls &&
         message.reasoning_content?.trim()) {
       // Only retry a completed, reasoning-only response. Never replay a tool call or a transport failure.
       const { reasoning_effort, ...direct } = input;
@@ -676,8 +676,10 @@ async function callModel(params, requestId) {
         const recovered = await recoveryModel.generateText({ ...direct, thinking: { type: "disabled" } });
         if (recovered?.error) return { completion };
         const answer = buildChatCompletion(recovered, params.model, requestId, params.messages.length);
-        for (const key of Object.keys(answer.usage)) answer.usage[key] += completion.usage[key];
-        return { completion: answer };
+        // Recovery is text-only; never introduce an unrequested tool into the next thinking turn.
+        const selected = answer.choices[0].message.tool_calls ? completion : answer;
+        selected.usage = Object.fromEntries(Object.keys(answer.usage).map(key => [key, answer.usage[key] + completion.usage[key]]));
+        return { completion: selected };
       } catch {
         // The first call completed and was billed. Do not turn it into a retryable failure.
         return { completion };
