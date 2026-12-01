@@ -51,11 +51,15 @@ test("only a length-truncated reasoning-only DeepSeek response gets one direct-a
   for (const [options, expected] of [
     [{}, 2], [{ secondEmpty: true }, 2], [{ recoveredTool: true }, 2], [{ text: "partial" }, 1], [{ tool }, 1],
     [{ finish: "stop" }, 1], [{ thinking: "" }, 1], [{ optOut: true }, 1],
-    [{ model: "hy4" }, 1], [{ effort: "none" }, 1],
+    [{ model: "hy4" }, 1], [{ effort: "none" }, 1], [{ recoveryError: "envelope" }, 2], [{ recoveryError: "throw" }, 2],
   ]) {
     const calls = [];
     const sdkModel = { generateText(input) {
       calls.push(input);
+      if (calls.length === 2 && options.recoveryError) {
+        if (options.recoveryError === "throw") throw Object.assign(new Error("busy"), { code: 429 });
+        return { error: { code: 429 } };
+      }
       const first = calls.length === 1 || options.secondEmpty;
       const text = first ? options.text ?? "" : "answer";
       const msg = { role: "assistant", content: text, ...(first && { reasoning_content: options.thinking ?? "private" }),
@@ -71,6 +75,11 @@ test("only a length-truncated reasoning-only DeepSeek response gets one direct-a
       messages: [{ role: "user", content: "hello" }], maxTokens: 10 };
     const completion = await handler.main(event);
     assert.equal(calls.length, expected);
+    if (options.recoveryError) {
+      assert.equal(completion.choices[0].finish_reason, "length");
+      assert.equal(completion.usage.total_tokens, 15);
+      continue;
+    }
     assert.equal(completion.usage.total_tokens, expected * 15);
     if (expected === 2) {
       assert.equal(calls[1].thinking.type, "disabled");
