@@ -7,7 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [0.2.15] - 2026-12-01
 
 - Preserve model HTTP 429 (including numeric codes) and its request ID. Do not retry quota exhaustion or unrelated errors.
-- Share a cooldown per endpoint, environment and model in each plugin process. Honor `Retry-After`; use local backoff when absent. Return longer waits immediately and recommend one concurrent request for new Magpie accounts. No cloud function update from 0.2.14.
+- Share a cooldown per endpoint, environment and model in each plugin process; capability probes share their own endpoint cooldown. Honor `Retry-After`; use local backoff when absent. Return longer waits immediately and recommend one concurrent request for new Magpie accounts.
+- Plugin rate-limit protection needs no cloud function update. Optional `aiProxy` 1.3.3 keeps a billed DeepSeek `length` completion if text recovery fails, and never switches a tool-enabled turn out of thinking for recovery.
 
 ## [0.2.14] - 2026-11-30
 

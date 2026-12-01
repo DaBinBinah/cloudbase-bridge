@@ -89,7 +89,7 @@ const MAX_MODEL_ID_LENGTH = 64;
 const MAX_TOOLS = 128;
 const MAX_TOOL_CALLS_PER_MESSAGE = 64;
 const MAX_TOOL_NAME_LENGTH = 128;
-const AI_PROXY_VERSION = "1.3.2";
+const AI_PROXY_VERSION = "1.3.3";
 const CHAT_SDK_TIMEOUT_MS = 90_000;
 
 /** Group name for the managed model pool — required by the official
