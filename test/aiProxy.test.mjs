@@ -643,3 +643,23 @@ test("safeErrorMessage bounds length and handles primitives", () => {
   assert.deepEqual(_internal.safeErrorMessage(undefined), "(no message)");
   assert.ok(_internal.safeErrorMessage("x".repeat(500)).length <= 301);
 });
+
+test("normalizeUsage preserves cached token details", () => {
+  const n = _internal.normalizeUsage;
+  assert.deepEqual(
+    n({ prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: 64 } }),
+    { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: 64 } },
+  );
+  assert.deepEqual(
+    n({ inputTokens: 200, outputTokens: 20, totalTokens: 220, cachedInputTokens: 128 }),
+    { prompt_tokens: 200, completion_tokens: 20, total_tokens: 220, prompt_tokens_details: { cached_tokens: 128 } },
+  );
+  assert.deepEqual(
+    n(null, { rawResponses: [{ usage: { prompt_tokens: 300, completion_tokens: 30, total_tokens: 330, cached_tokens: 256 } }] }),
+    { prompt_tokens: 300, completion_tokens: 30, total_tokens: 330, prompt_tokens_details: { cached_tokens: 256 } },
+  );
+  assert.deepEqual(
+    n({ prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }),
+    { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  );
+});
