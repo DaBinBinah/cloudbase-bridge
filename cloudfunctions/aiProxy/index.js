@@ -479,15 +479,57 @@ function newCompletionId() {
   return "chatcmpl-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
 }
 
-function normalizeUsage(usage) {
+function normalizeUsage(usage, result) {
   const toInt = (value) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0);
-  const promptTokens = toInt(usage && usage.prompt_tokens);
-  const completionTokens = toInt(usage && usage.completion_tokens);
-  return {
+  const isObj = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  const firstInt = (...values) => {
+    for (const value of values) {
+      const n = toInt(value);
+      if (n > 0) return n;
+    }
+    return 0;
+  };
+  let rawUsage = null;
+  if (result && Array.isArray(result.rawResponses) && result.rawResponses.length > 0) {
+    const raw = result.rawResponses[result.rawResponses.length - 1];
+    if (isObj(raw) && isObj(raw.usage)) rawUsage = raw.usage;
+  }
+  const details = isObj(usage) && isObj(usage.prompt_tokens_details) ? usage.prompt_tokens_details : null;
+  const rawDetails = isObj(rawUsage) && isObj(rawUsage.prompt_tokens_details) ? rawUsage.prompt_tokens_details : null;
+  const cachedTokens = firstInt(
+    details && details.cached_tokens,
+    usage && usage.cached_tokens,
+    usage && usage.cachedInputTokens,
+    usage && usage.cache_read_input_tokens,
+    rawDetails && rawDetails.cached_tokens,
+    rawUsage && rawUsage.cached_tokens,
+    rawUsage && rawUsage.cachedInputTokens,
+    rawUsage && rawUsage.cache_read_input_tokens,
+  );
+  const cacheWriteTokens = firstInt(
+    details && details.cache_write_tokens,
+    usage && usage.cache_creation_input_tokens,
+    usage && usage.cacheCreationInputTokens,
+    usage && usage.cache_write_tokens,
+    rawDetails && rawDetails.cache_write_tokens,
+    rawUsage && rawUsage.cache_creation_input_tokens,
+    rawUsage && rawUsage.cacheCreationInputTokens,
+    rawUsage && rawUsage.cache_write_tokens,
+  );
+  const promptTokens = firstInt(usage && usage.prompt_tokens, usage && usage.inputTokens, rawUsage && rawUsage.prompt_tokens, rawUsage && rawUsage.inputTokens);
+  const completionTokens = firstInt(usage && usage.completion_tokens, usage && usage.outputTokens, rawUsage && rawUsage.completion_tokens, rawUsage && rawUsage.outputTokens);
+  const normalized = {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
-    total_tokens: toInt(usage && usage.total_tokens) || promptTokens + completionTokens,
+    total_tokens: firstInt(usage && usage.total_tokens, usage && usage.totalTokens, rawUsage && rawUsage.total_tokens, rawUsage && rawUsage.totalTokens) || promptTokens + completionTokens,
   };
+  if (cachedTokens > 0 || cacheWriteTokens > 0) {
+    normalized.prompt_tokens_details = {
+      ...(cachedTokens > 0 ? { cached_tokens: cachedTokens } : {}),
+      ...(cacheWriteTokens > 0 ? { cache_write_tokens: cacheWriteTokens } : {}),
+    };
+  }
+  return normalized;
 }
 
 /**
@@ -563,7 +605,7 @@ function buildChatCompletion(result, model, requestId, inputMessageCount) {
                 : "stop",
       },
     ],
-    usage: normalizeUsage(result && result.usage),
+    usage: normalizeUsage(result && result.usage, result),
     ...(requestId ? { request_id: requestId } : {}),
   };
 }

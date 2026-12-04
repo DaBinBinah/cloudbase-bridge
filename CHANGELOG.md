@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+- `aiProxy` now forwards prompt-cache accounting in `usage`:
+  `prompt_tokens_details.cached_tokens`, plus `cache_write_tokens` when the
+  upstream reports Anthropic-style cache creation. Usage normalization used to
+  rebuild the usage object from three fields, so clients saw a cache hit rate of
+  zero on every request even when the provider served the prompt from its
+  prefix cache. `prompt_tokens` still counts the whole prompt, cached prefix
+  included, so token totals do not move; only the missing detail is added.
+
 ## [0.2.12] - 2026-11-28
 
 - Magpie can now offer model-specific thinking levels from `aiProxy`. DSH **Off** explicitly disables thinking; **High** requests it. Disabling the level selector in Magpie instead leaves thinking up to the model.

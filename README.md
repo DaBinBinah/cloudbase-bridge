@@ -128,6 +128,29 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 
 Errors come back as OpenAI-style `{ error: { message, code } }`, and the message usually says what happened. The common ones: `FUNCTIONS_NOT_FOUND` (function not deployed, or wrong environment), `AI_CHANNEL_NOT_ALLOWED` (the function must call the model via the Node SDK), `AI_MODEL_NOT_SUPPORTED` (model not available in your environment), 401 `PERMISSION_DENIED` (wrong or wrong-type API Key), timeouts, and `EXCEED_TOKEN_QUOTA_LIMIT` (quota spent or expired). Fixes for each are in [`docs/troubleshooting.md`](docs/troubleshooting.md).
 
+## Token usage and prompt caching
+
+`aiProxy` passes the upstream token accounting through in the OpenAI `usage`
+shape:
+
+- `prompt_tokens` — the whole prompt, cached prefix included;
+- `completion_tokens` / `total_tokens` — unchanged;
+- `prompt_tokens_details.cached_tokens` — the slice of `prompt_tokens` served
+  from the provider's prefix cache (DeepSeek automatic caching, or an Anthropic
+  `cache_read_input_tokens` field when the upstream reports one);
+- `prompt_tokens_details.cache_write_tokens` — Anthropic-style
+  `cache_creation_input_tokens`, when the upstream reports it.
+
+`prompt_tokens_details` is omitted when the provider reports no cache activity,
+so responses for models without caching are unchanged. Because clients derive
+the uncached part as `prompt_tokens - cached_tokens`, a wrong or missing
+`prompt_tokens` shows up as an impossible hit rate; both halves therefore come
+from the same upstream payload.
+
+Cache numbers only reach clients once the function is redeployed
+(`tcb fn deploy aiProxy --force`): an older deployed function drops them during
+usage normalization, which is exactly the "cache hit rate is always 0" symptom.
+
 ## Known limitations
 
 - No true streaming: the upstream reply is one-shot, SSE is synthesized locally, so the first token only arrives when generation finishes;

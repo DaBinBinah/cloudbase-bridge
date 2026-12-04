@@ -511,6 +511,14 @@ function normalizeCompletion(value) {
             prompt_tokens: typeof value.usage.prompt_tokens === "number" ? value.usage.prompt_tokens : 0,
             completion_tokens: typeof value.usage.completion_tokens === "number" ? value.usage.completion_tokens : 0,
             total_tokens: typeof value.usage.total_tokens === "number" ? value.usage.total_tokens : 0,
+            ...(isPlainObject(value.usage.prompt_tokens_details)
+                ? {
+                    prompt_tokens_details: {
+                        cached_tokens: typeof value.usage.prompt_tokens_details.cached_tokens === "number" ? value.usage.prompt_tokens_details.cached_tokens : 0,
+                        cache_write_tokens: typeof value.usage.prompt_tokens_details.cache_write_tokens === "number" ? value.usage.prompt_tokens_details.cache_write_tokens : 0,
+                    },
+                }
+                : {}),
         }
         : null;
     return {
