@@ -122,6 +122,8 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 | --- | --- | --- |
 | `envId` / `region` / `functionName` | fallbacks beyond the login answers (handy under plain OpenCode, where the login prompts may not render) | — / `cn` / `aiProxy` |
 | `timeoutMs` | how long one function invocation may take | 150000 |
+| `maxConcurrency` | function invocations per CloudBase account; extra turns wait for a slot (1–10) | 1 |
+| `assumeReasoningLevels` | send `reasoning_effort` even when the deployed function does not list levels; only for a function you know accepts them | off |
 | `gatewayBaseUrl` | testing-only gateway URL override | unset |
 
 ## When something goes wrong
@@ -130,7 +132,7 @@ Errors come back as OpenAI-style `{ error: { message, code } }`, and the message
 
 ## Known limitations
 
-- No true streaming: the upstream reply is one-shot, SSE is synthesized locally, so the first token only arrives when generation finishes;
+- No true streaming: the upstream reply is one-shot and the SSE frames are synthesized locally. A turn that finishes within 20 s answers exactly like before; a slower one opens the stream first and sends a keep-alive chunk every 10 s, so gateways with a first-token budget see a live stream — the reply text itself still arrives at the end. Because a slow stream has already answered `200`, its failures arrive as a `{"error": ...}` frame instead of an error status;
 - tool calling needs aiProxy 1.1.0 or later — redeploy the function (`tcb fn deploy aiProxy --force`) after upgrading the plugin from 0.2.4 or earlier;
 - image input needs aiProxy 1.3.0 or later, on user messages only; `hy3` takes text only, and video / file input is not forwarded;
 - very long outputs can hit the function's 120 s timeout;

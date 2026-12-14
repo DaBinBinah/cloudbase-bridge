@@ -124,6 +124,8 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 | --- | --- | --- |
 | `envId` / `region` / `functionName` | 登录信息之外的后备值（纯 OpenCode 环境下登录提问不一定有，可以用它兜底） | — / `cn` / `aiProxy` |
 | `timeoutMs` | 单次调用云函数的最长等待 | 150000 |
+| `maxConcurrency` | 每个 CloudBase 账号同时进行的云函数调用数，超出的请求排队等槽位（1–10） | 1 |
+| `assumeReasoningLevels` | 即使线上函数没公布档位也发送 `reasoning_effort`；只对你确认支持的函数打开 | 关闭 |
 | `gatewayBaseUrl` | 测试用的网关地址覆盖 | 不设置 |
 
 ## 出错了怎么办
@@ -132,7 +134,7 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 
 ## 已知限制
 
-- 没有真流式：上游是一次性返回，SSE 在本地合成，所以首 token 要等整段生成完；
+- 没有真流式：上游一次性返回，SSE 帧由本地合成。20 秒内结束的回合与以前完全一样；更慢的回合会先打开流、每 10 秒补一个保活空帧，让有首 token 预算的网关看到活流——正文仍然要等生成完才到。因为有慢回合已经返回了 `200`，它的错误会以 `{"error": ...}` 帧的形式出现，而不是错误状态码；
 - 工具调用需要 aiProxy 1.1.0 及以上——插件从 0.2.4 或更早版本升级后，要重新部署一次云函数（`tcb fn deploy aiProxy --force`）；
 - 图片输入需要 aiProxy 1.3.0 及以上，且只能放在 user 消息里；`hy3` 只接受文字，视频和文件输入不转发；
 - 特别长的输出可能撞上云函数 120 秒超时；
