@@ -89,7 +89,7 @@ Agent ─► magpie 网关 ─► 插件 ── POST /v1/functions/aiProxy ─�
 
 ## 部署 aiProxy
 
-需要聊天和生图时，使用上面的[合并 ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.15/aiProxy-unified-with-deps.zip) 即可。**以下 CLI 仅部署聊天／看图函数，不要用它覆盖合并包。** [聊天函数操作指南](cloudfunctions/aiProxy/README.md)：
+需要聊天和生图时，使用上面的合并 ZIP 即可。**以下 CLI 仅部署聊天／看图函数，不要用它覆盖合并包。** [聊天函数操作指南](cloudfunctions/aiProxy/README.md)：
 
 ```bash
 cp cloudbaserc.example.json cloudbaserc.json   # 把 envId 改成你的
@@ -143,6 +143,8 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 ## 出错了怎么办
 
 错误会以 OpenAI 风格的 `{ error: { message, code } }` 返回，message 里通常已经写清原因。常见的几种：`FUNCTIONS_NOT_FOUND`（函数没部署或环境不对）、`AI_CHANNEL_NOT_ALLOWED`（函数必须走 Node SDK 调模型）、`AI_MODEL_NOT_SUPPORTED`（你的环境不支持这个模型）、401 `PERMISSION_DENIED`（API Key 不对或类型不对）、超时、`EXCEED_TOKEN_QUOTA_LIMIT`（额度用完或过期）。逐条的排查办法见 [`docs/troubleshooting.md`](docs/troubleshooting.md)。
+
+遇到临时 `429`，插件优先采用腾讯给的等待时间，没有提示才自行退避。例如腾讯要求等 60 秒，插件会立即返回 `429`；即使 DSH 一秒后又试，同一插件进程也会在本地告诉它「还要等约 59 秒」，不会再调用这个环境的同一模型。冷却到期自动恢复；不同 Magpie 实例不共享冷却。新账号建议并发为 `1`，不是提高腾讯配额。仅为限流保护，更新插件就行。需要 DeepSeek 补答修复时再部署 `aiProxy` 1.3.3。
 
 ## 已知限制
 

@@ -89,7 +89,7 @@ Download the image before the link expires. Each prompt requests a new image; hi
 
 ## Deploy aiProxy
 
-For chat **and** image generation, use the [unified ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.15/aiProxy-unified-with-deps.zip) above. **The following CLI deploys only chat and image input; do not run it over the unified ZIP.** [Chat function guide](cloudfunctions/aiProxy/README.md):
+For chat **and** image generation, use the unified ZIP above. **The following CLI deploys only chat and image input; do not run it over the unified ZIP.** [Chat function guide](cloudfunctions/aiProxy/README.md):
 
 ```bash
 cp cloudbaserc.example.json cloudbaserc.json   # set envId to yours
@@ -143,6 +143,8 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 ## When something goes wrong
 
 Errors come back as OpenAI-style `{ error: { message, code } }`, and the message usually says what happened. The common ones: `FUNCTIONS_NOT_FOUND` (function not deployed, or wrong environment), `AI_CHANNEL_NOT_ALLOWED` (the function must call the model via the Node SDK), `AI_MODEL_NOT_SUPPORTED` (model not available in your environment), 401 `PERMISSION_DENIED` (wrong or wrong-type API Key), timeouts, and `EXCEED_TOKEN_QUOTA_LIMIT` (quota spent or expired). Fixes for each are in [`docs/troubleshooting.md`](docs/troubleshooting.md).
+
+Transient `429` responses use upstream `Retry-After` or, without it, local backoff. A 60-second hint is returned immediately; a client retry one second later gets a local `429` with about 59 seconds left, without another model call. Cooldowns apply to the same model and environment in one plugin process, not across Magpie instances. Local cooldown memory is bounded to 24 hours. The suggested concurrency for new accounts is `1`; this does not change the upstream limit. Rate-limit protection only needs a plugin update. Deploy `aiProxy` 1.3.3 separately for the DeepSeek text-recovery fixes.
 
 ## Known limitations
 

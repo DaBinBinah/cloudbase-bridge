@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.15] - 2026-12-01
+
+- Preserve model HTTP 429 (including numeric codes) and its request ID. Do not retry quota exhaustion or unrelated errors.
+- Share a cooldown per endpoint, environment and model in each plugin process; capability probes share their own endpoint cooldown. Honor `Retry-After`; use local backoff when absent. Return longer waits immediately and recommend one concurrent request for new Magpie accounts.
+- Plugin rate-limit protection needs no cloud function update. Optional `aiProxy` 1.3.3 keeps a billed DeepSeek `length` completion if text recovery fails, and never switches a tool-enabled turn out of thinking for recovery.
+
+## [0.2.14] - 2026-11-30
+
+- Ships `aiProxy` 1.3.2 in the npm package and the unified release ZIP. The chat SDK now waits up to 90 seconds. If DeepSeek spends its output budget entirely on reasoning, the function makes at most one additional billable request without thinking. Set `AI_PROXY_REASONING_RECOVERY=off` to disable that retry. Updating the plugin alone does not update a deployed function.
+
+## [0.2.13] - 2026-11-30
+
+- Queue requests per account and back off on transient 429s. Quota exhaustion is returned without retrying.
+
 ## [0.2.12] - 2026-11-28
 
 - Magpie can now offer model-specific thinking levels from `aiProxy`. DSH **Off** explicitly disables thinking; **High** requests it. Disabling the level selector in Magpie instead leaves thinking up to the model.

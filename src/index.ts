@@ -36,7 +36,7 @@
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
 
-export const PLUGIN_VERSION = "0.2.12" as const;
+export const PLUGIN_VERSION = "0.2.15" as const;
 
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
@@ -461,6 +461,8 @@ function mapGatewayError(
     case "EXCEED_CONCURRENT_REQUEST_LIMIT":
     case "FUNCTIONS_EXCEED_RESOURCE_LIMIT":
     case "EXCEED_RATE_LIMIT":
+    case "RATE_LIMITED":
+    case "TOO_MANY_REQUESTS":
       return errorResponse(
         429,
         `CloudBase concurrency/rate limit reached (code: ${code}). Retry later or lower magpie.maxConcurrency for this provider.`,
@@ -497,7 +499,7 @@ function mapFunctionError(
   err: Json,
   requestId?: string,
 ): Response {
-  const code = typeof err.code === "string" ? err.code : "UPSTREAM_ERROR";
+  const code = err.code === 429 ? "429" : typeof err.code === "string" ? err.code : "UPSTREAM_ERROR";
   const message = typeof err.message === "string" ? truncate(err.message, 400) : "aiProxy returned an error without a message.";
   const innerRequestId = typeof err.requestId === "string" ? err.requestId : requestId;
   switch (code) {
@@ -512,8 +514,11 @@ function mapFunctionError(
       return errorResponse(404, message, { code, requestId: innerRequestId });
     case "AI_CHANNEL_NOT_ALLOWED":
       return errorResponse(403, message, { code, requestId: innerRequestId });
+    case "429":
     case "EXCEED_TOKEN_QUOTA_LIMIT":
+    case "EXCEED_QUOTA":
     case "EXCEED_CONCURRENT_REQUEST_LIMIT":
+    case "FUNCTIONS_EXCEED_RESOURCE_LIMIT":
     case "EXCEED_RATE_LIMIT":
     case "RATE_LIMITED":
     case "TOO_MANY_REQUESTS":
@@ -886,37 +891,41 @@ function resolveAccountConfig(
  * ------------------------------------------------------------------ */
 
 const PERMANENT_QUOTA_CODES = new Set(["EXCEED_TOKEN_QUOTA_LIMIT", "EXCEED_QUOTA"]);
-const TRANSIENT_RATE_LIMIT_CODES = new Set([
-  "EXCEED_CONCURRENT_REQUEST_LIMIT",
-  "FUNCTIONS_EXCEED_RESOURCE_LIMIT",
-  "EXCEED_RATE_LIMIT",
-  "RATE_LIMITED",
-  "TOO_MANY_REQUESTS",
-]);
-
-function isTransientRateLimit(status: number, code: string, message: string): boolean {
-  if (PERMANENT_QUOTA_CODES.has(code)) return false;
-  if (TRANSIENT_RATE_LIMIT_CODES.has(code)) return true;
-  if (status === 429) return true;
-  return /\(429\)|rate.?limit|too many requests/i.test(message);
+function isTransientRateLimit(response: Response, code: unknown): boolean {
+  return response.status === 429 && !PERMANENT_QUOTA_CODES.has(String(code));
 }
 
-function parseRetryAfterMs(header: string | null): number | null {
-  if (!header) return null;
-  const secs = Number(header.trim());
-  if (Number.isFinite(secs) && secs >= 0) return Math.min(15_000, Math.round(secs * 1000));
-  const dateMs = Date.parse(header);
-  if (Number.isFinite(dateMs)) return Math.min(15_000, Math.max(0, dateMs - Date.now()));
-  return null;
+const MAX_INLINE_BACKOFF_MS = 15_000;
+
+function readRetryAfter(headers: Headers): { value: string; delayMs: number } | null {
+  const value = headers.get("retry-after")?.trim();
+  if (!value) return null;
+  if (/^\d+$/.test(value)) return { value, delayMs: Number(value) * 1000 };
+  // Date.parse alone also accepts non-HTTP dates such as "-1" or "Mon, 1".
+  if (!/^(?:[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Z][a-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})$/.test(value)) return null;
+  const time = Date.parse(value.endsWith(" GMT") ? value : `${value} GMT`);
+  return Number.isFinite(time) ? { value: new Date(time).toUTCString(), delayMs: Math.max(0, time - Date.now()) } : null;
 }
 
-function computeBackoffMs(attempt: number, baseDelayMs: number, retryAfterHeader: string | null): number {
-  const retryAfter = parseRetryAfterMs(retryAfterHeader);
-  if (retryAfter !== null) return retryAfter;
+function applyRetryAfter(response: Response, upstream: Response): number | null {
+  const hint = readRetryAfter(upstream.headers);
+  if (hint && response.status === 429) response.headers.set("retry-after", hint.value);
+  return hint?.delayMs ?? null;
+}
+
+function rateLimitResult(response: Response, upstream: Response, code: unknown) {
+  const retryAfterMs = applyRetryAfter(response, upstream);
+  if (isTransientRateLimit(response, code)) {
+    return { retryable429: { response, retryAfterMs } };
+  }
+  return { response };
+}
+
+function computeBackoffMs(attempt: number, baseDelayMs: number): number {
   if (baseDelayMs <= 0) return 0;
-  const raw = Math.min(15_000, baseDelayMs * Math.pow(2, attempt));
+  const raw = Math.min(MAX_INLINE_BACKOFF_MS, baseDelayMs * Math.pow(2, attempt));
   const jitter = 0.85 + Math.random() * 0.3;
-  return Math.round(raw * jitter);
+  return Math.min(MAX_INLINE_BACKOFF_MS, Math.round(raw * jitter));
 }
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
@@ -938,6 +947,23 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 class ConcurrencyQueue {
   private active = 0;
   private readonly waiters: Array<{ grant: () => void; reject: (err: unknown) => void }> = [];
+  private readonly resumeAt = new Map<string, number>();
+
+  hold(model: string, ms: number): void {
+    if (ms <= 0) return;
+    // Bound local state for implausibly long hints; the original is still forwarded.
+    const until = Date.now() + Math.min(ms, 86_400_000);
+    this.resumeAt.set(model, Math.max(until, this.resumeAt.get(model) ?? 0));
+  }
+
+  cooldown(model: string): Response | undefined {
+    const seconds = Math.ceil(((this.resumeAt.get(model) ?? 0) - Date.now()) / 1000);
+    if (seconds > 0) return errorResponse(429, `CloudBase recently rate-limited ${model}. Retry in ${seconds}s; this attempt was not forwarded.`, {
+      code: "LOCAL_RATE_LIMIT_COOLDOWN", headers: { "retry-after": String(seconds) },
+    });
+    this.resumeAt.delete(model);
+    return undefined;
+  }
 
   async run<T>(limit: number, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
     if (signal?.aborted) throw signal.reason ?? new Error("aborted");
@@ -979,13 +1005,21 @@ class ConcurrencyQueue {
 
 const accountQueues = new Map<string, ConcurrencyQueue>();
 
-function getAccountQueue(key: string): ConcurrencyQueue {
+function getAccountQueue(cfg: AccountConfig): ConcurrencyQueue {
+  const key = `${cfg.envId}:${invokeUrl(cfg)}`;
   let queue = accountQueues.get(key);
   if (!queue) {
     queue = new ConcurrencyQueue();
     accountQueues.set(key, queue);
   }
   return queue;
+}
+
+function recordDelay(queue: ConcurrencyQueue, key: string, response: Response, hint: number | null, attempt: number, baseMs: number): number {
+  const delay = hint ?? computeBackoffMs(attempt, baseMs);
+  queue.hold(key, delay);
+  if (hint === null && delay > 0) response.headers.set("retry-after", String(Math.ceil(delay / 1000)));
+  return delay;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1064,15 +1098,18 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
     );
   }
 
-  const queue = getAccountQueue(`${cfg.envId}:${cfg.functionName}`);
+  const queue = getAccountQueue(cfg);
   let functionName = cfg.functionName;
   let functionResult: unknown;
   let timeoutSignal: AbortSignal | undefined;
 
   try {
     const outcome = await queue.run(cfg.maxConcurrency, init?.signal, async () => {
+      const cooling = queue.cooldown(model);
+      if (cooling) return { response: cooling };
       // Start the invocation timeout only after acquiring a concurrency slot so
       // queued requests do not spend their timeout budget waiting in line.
+      const deadline = Date.now() + cfg.timeoutMs;
       timeoutSignal = AbortSignal.timeout(cfg.timeoutMs);
       const signal = combineSignals(init?.signal, timeoutSignal);
 
@@ -1102,8 +1139,9 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           } else {
             functionName = IMAGE_FUNCTION;
           }
-        } catch {
+        } catch (err) {
           if (init?.signal?.aborted) throw init.signal.reason;
+          if (err instanceof PingHttpError && err.response.status === 429) return { response: err.response };
           return { response: errorResponse(502, `Image capability check failed for ${cfg.functionName}; no image request was sent.`, { code: "IMAGE_ROUTE_UNAVAILABLE" }) };
         }
       }
@@ -1122,7 +1160,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
 
       log("debug", `invoke ${functionName} model=${model} stream=${stream} bytes=${payloadBytes}`);
 
-      const invokeOnce = async (): Promise<{ response?: Response; functionResult?: unknown; requestId?: string; retryable429?: { retryAfter: string | null; response: Response } }> => {
+      const invokeOnce = async (): Promise<{ response?: Response; functionResult?: unknown; requestId?: string; retryable429?: { retryAfterMs: number | null; response: Response } }> => {
         let upstream: Response;
         try {
           upstream = await fetch(invokeUrl(cfg, functionName), {
@@ -1165,17 +1203,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           const bodyObj = parseGatewayErrorBody(text);
           const mapped = mapGatewayError(upstream.status, bodyObj, functionName);
           log("warn", `invoke failed status=${upstream.status} code=${reqId ?? "-"}`);
-          const code = bodyObj.code ?? `HTTP_${upstream.status}`;
-          const message = bodyObj.message ?? text;
-          if (isTransientRateLimit(upstream.status, code, message)) {
-            return {
-              retryable429: {
-                retryAfter: upstream.headers.get("retry-after"),
-                response: mapped,
-              },
-            };
-          }
-          return { response: mapped };
+          return rateLimitResult(mapped, upstream, bodyObj.code);
         }
 
         const responseText = await upstream.text();
@@ -1198,46 +1226,36 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           const errObj = parsed.error as Json;
           const mapped = mapFunctionError(errObj, reqId);
           const errCode = typeof errObj.code === "string" ? errObj.code : "unknown";
-          const errMsg = typeof errObj.message === "string" ? errObj.message : "";
           log("warn", `aiProxy error envelope: ${errCode}`);
-          if (isTransientRateLimit(mapped.status, errCode, errMsg)) {
-            return {
-              retryable429: {
-                retryAfter: upstream.headers.get("retry-after"),
-                response: mapped,
-              },
-            };
-          }
-          return { response: mapped };
+          return rateLimitResult(mapped, upstream, errObj.code);
         }
 
         // Image function failure envelope ({ ok: false, code, message }).
         if (isImage && isPlainObject(parsed) && parsed.ok === false) {
           const mapped = mapFunctionError(parsed, reqId);
           const errCode = typeof parsed.code === "string" ? parsed.code : "unknown";
-          const errMsg = typeof parsed.message === "string" ? parsed.message : "";
           log("warn", `image function error envelope: ${errCode}`);
-          if (isTransientRateLimit(mapped.status, errCode, errMsg)) {
-            return {
-              retryable429: {
-                retryAfter: upstream.headers.get("retry-after"),
-                response: mapped,
-              },
-            };
-          }
-          return { response: mapped };
+          return rateLimitResult(mapped, upstream, parsed.code);
         }
 
         return { functionResult: parsed, requestId: reqId };
       };
 
       for (let attempt = 0; ; attempt += 1) {
+        const cooling = queue.cooldown(model);
+        if (cooling) return { response: cooling };
         const res = await invokeOnce();
         if (!res.retryable429) return res;
-        if (attempt >= cfg.rateLimitMaxRetries) return { response: res.retryable429.response };
-        const delayMs = computeBackoffMs(attempt, cfg.rateLimitBaseDelayMs, res.retryable429.retryAfter);
+        const { response, retryAfterMs } = res.retryable429;
+        const delayMs = recordDelay(queue, model, response, retryAfterMs, attempt, cfg.rateLimitBaseDelayMs);
+        if (attempt >= cfg.rateLimitMaxRetries || delayMs > MAX_INLINE_BACKOFF_MS || delayMs >= deadline - Date.now()) {
+          return { response };
+        }
         log("warn", `rate limited (429) for model=${model}, retrying attempt ${attempt + 1}/${cfg.rateLimitMaxRetries} in ${delayMs} ms`);
-        await sleepAbortable(delayMs, signal);
+        const resumeAt = Date.now() + delayMs;
+        do {
+          await sleepAbortable(resumeAt - Date.now(), signal);
+        } while (Date.now() < resumeAt);
       }
     });
     if (outcome.response) return outcome.response;
@@ -1297,6 +1315,11 @@ function reasoningLevels(ping: PingResult, model: string): string[] {
 }
 
 async function invokePing(cfg: AccountConfig, signal?: AbortSignal): Promise<PingResult> {
+  signal?.throwIfAborted();
+  const queue = getAccountQueue(cfg);
+  const key = "capability check";
+  const cooldown = queue.cooldown(key);
+  if (cooldown) throw new PingHttpError(cooldown);
   const upstream = await fetch(invokeUrl(cfg), {
     method: "POST",
     headers: {
@@ -1308,11 +1331,19 @@ async function invokePing(cfg: AccountConfig, signal?: AbortSignal): Promise<Pin
     body: JSON.stringify({ action: "ping" }),
     signal: combineSignals(signal, AbortSignal.timeout(15_000)),
   });
+  const fail = (mapped: Response, code: unknown): never => {
+    const hint = applyRetryAfter(mapped, upstream);
+    if (isTransientRateLimit(mapped, code)) recordDelay(queue, key, mapped, hint, 0, cfg.rateLimitBaseDelayMs);
+    throw new PingHttpError(mapped);
+  };
   if (!upstream.ok) {
     const body = parseGatewayErrorBody(await upstream.text().catch(() => ""));
-    throw new PingHttpError(mapGatewayError(upstream.status, body, cfg.functionName));
+    fail(mapGatewayError(upstream.status, body, cfg.functionName), body.code);
   }
   const parsed: unknown = await upstream.json();
+  if (isPlainObject(parsed) && isPlainObject(parsed.error)) {
+    fail(mapFunctionError(parsed.error, upstream.headers.get("x-request-id") ?? undefined), parsed.error.code);
+  }
   if (!isPlainObject(parsed) || parsed.ok !== true) {
     throw new Error("ping returned an unexpected body");
   }

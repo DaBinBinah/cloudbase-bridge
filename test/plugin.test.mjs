@@ -13,7 +13,7 @@ const { CloudbaseBridge, _internal, PLUGIN_VERSION } = pluginModule;
 const TEST_KEY = "test-apikey-not-a-real-secret";
 
 /** Build a plugin instance with mocked logging. */
-async function makePlugin() {
+async function makePlugin(options = {}) {
   const logs = [];
   const input = {
     client: {
@@ -26,7 +26,7 @@ async function makePlugin() {
     project: { id: "test" },
     directory: "/tmp",
   };
-  const hooks = await CloudbaseBridge(input, {});
+  const hooks = await CloudbaseBridge(input, options);
   return { hooks, logs };
 }
 
@@ -490,17 +490,28 @@ test("aiProxy error envelopes map by code", async () => {
     [{ code: "AI_MODEL_NOT_SUPPORTED", message: "nope" }, 404],
     [{ code: "AI_CHANNEL_NOT_ALLOWED", message: "nope" }, 403],
     [{ code: "EXCEED_TOKEN_QUOTA_LIMIT", message: "nope" }, 429],
+    [{ code: "EXCEED_QUOTA", message: "quota exceeded" }, 429],
+    [{ code: "EXCEED_CONCURRENT_REQUEST_LIMIT", message: "busy" }, 429],
+    [{ code: "FUNCTIONS_EXCEED_RESOURCE_LIMIT", message: "busy" }, 429],
+    [{ code: "EXCEED_RATE_LIMIT", message: "too frequent" }, 429],
+    [{ code: "RATE_LIMITED", message: "busy" }, 429],
+    [{ code: "TOO_MANY_REQUESTS", message: "busy" }, 429],
+    [{ code: "429", message: "The model call failed (429)." }, 429],
+    [{ code: 429, message: "The model call failed (429)." }, 429],
     [{ code: "TCB_ENV_MISSING", message: "no TCB_ENV" }, 502],
     [{ code: "UPSTREAM_ERROR", message: "boom" }, 502],
+    [{ code: "OTHER_ERROR", message: "err 429 while parsing" }, 502],
   ];
   for (const [envelope, expectedStatus] of cases) {
-    const gw = mockGateway(async () => new Response(JSON.stringify({ error: envelope }), { status: 200 }));
+    const gw = mockGateway(async () => new Response(JSON.stringify({ error: { ...envelope, requestId: "req-model" } }), { status: 200, headers: { "Retry-After": "0" } }));
     try {
       const doFetch = await loaderFetch(hooks);
       const res = await doFetch(chatBody());
       assert.equal(res.status, expectedStatus, `${envelope.code} -> ${expectedStatus}`);
       const payload = await res.json();
-      assert.equal(payload.error.code, envelope.code);
+      assert.equal(payload.error.code, String(envelope.code));
+      assert.equal(payload.error.requestId, "req-model");
+      if (expectedStatus === 429) assert.equal(payload.error.type, "rate_limit_error");
     } finally {
       gw.restore();
     }
@@ -531,6 +542,123 @@ test("non-JSON and shapeless aiProxy replies become 502", async () => {
   } finally {
     gw2.restore();
   }
+});
+
+test("long Retry-After reaches the client without an early retry or unrelated upstream headers", async () => {
+  const hooks = await CloudbaseBridge({}, { image_generation: true, timeoutMs: 1000 });
+  const date = new Date(Date.now() + 120_000).toUTCString();
+  const error = { code: "EXCEED_CONCURRENT_REQUEST_LIMIT", message: "busy", requestId: "limited" };
+  for (const [gateway, reply, model, status, hint] of [
+    [mockGateway, error, "hy3", 429, "60"],
+    [mockGateway, { error }, "hy3", 200, date],
+    [splitImageGateway, { ...error, ok: false }, IMAGE_MODEL, 200, "30"],
+  ]) {
+    const doFetch = await loaderFetch(hooks, fakeAuth({ envId: `env-long-${status}-${model.split("/").length}` }));
+    const gw = gateway(async () => Response.json(reply, { status, headers: { "Retry-After": hint, "X-Upstream-Only": "private" } }));
+    try {
+      const res = await doFetch(chatBody({ model }));
+      assert.equal(gw.calls.length, 1);
+      assert.equal(res.status, 429);
+      assert.equal(res.headers.get("Retry-After"), hint);
+      assert.equal(res.headers.get("X-Upstream-Only"), null);
+      assert.equal((await res.json()).error.requestId, "limited");
+    } finally { gw.restore(); }
+  }
+});
+
+test("short retry hints respect the retry budget; malformed hints are not forwarded", async () => {
+  const doFetch = await loaderFetch(await CloudbaseBridge({}, { rateLimitMaxRetries: 1, rateLimitBaseDelayMs: 0 }));
+  for (const hint of ["0", "-1", "not-a-date", "Mon, 1"]) {
+    const gw = mockGateway(async () => Response.json({ message: "busy" }, { status: 429, headers: { "Retry-After": hint } }));
+    try {
+      const res = await doFetch(chatBody());
+      assert.equal(gw.calls.length, 2);
+      assert.equal(res.status, 429);
+      assert.equal(res.headers.get("Retry-After"), hint === "0" ? "0" : null);
+    } finally { gw.restore(); }
+  }
+});
+
+test("rate-limited capability probes share a cooldown across models and discovery without blocking plain chat", async () => {
+  const hooks = await CloudbaseBridge({}, { image_generation: true });
+  for (const status of [200, 429]) {
+    const auth = fakeAuth({ envId: `env-probe-cooldown-${status}` });
+    const doFetch = await loaderFetch(hooks, auth);
+    const gw = mockGateway(async (_url, init) => JSON.parse(init.body).action === "chat" ? Response.json(aiProxyCompletion()) :
+      Response.json({ error: { code: 429 } }, { status, headers: { "Retry-After": "45" } }));
+    try {
+      for (const options of [{ model: "hy4", reasoning_effort: "high" }, { model: IMAGE_MODEL }]) {
+        const res = await doFetch(chatBody(options));
+        assert.equal(res.status, 429);
+        assert.equal(res.headers.get("Retry-After"), "45");
+      }
+      await hooks.provider.models({ models: {} }, { auth });
+      assert.deepEqual(gw.calls.map(c => JSON.parse(c.init.body).action), ["ping"]);
+      assert.equal((await doFetch(chatBody({ model: "hy4" }))).status, 200);
+    } finally { gw.restore(); }
+  }
+});
+
+test("queued and new requests share a model cooldown across loaders, not environments or models", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const hooks = await CloudbaseBridge({});
+  const env = fakeAuth({ envId: "env-queue-cooldown" });
+  const send = await loaderFetch(hooks, env);
+  const anotherLoader = await loaderFetch(hooks, env);
+  const anotherEnv = await loaderFetch(hooks, fakeAuth({ envId: "env-independent" }));
+  const gw = mockGateway(async (_url, _init, calls) => calls.length === 1
+    ? Response.json({ code: "EXCEED_CONCURRENT_REQUEST_LIMIT", requestId: "upstream-id" }, { status: 429, headers: { "Retry-After": "60" } })
+    : Response.json(aiProxyCompletion()));
+  try {
+    const [first, second, third] = await Promise.all([send(chatBody()), anotherLoader(chatBody({ reasoning_effort: "high" })), send(chatBody())]);
+    assert.equal((await first.json()).error.requestId, "upstream-id");
+    for (const r of [second, third]) {
+      assert.equal(r.status, 429);
+      assert.equal(r.headers.get("retry-after"), "60");
+      const { error } = await r.json();
+      assert.equal(error.code, "LOCAL_RATE_LIMIT_COOLDOWN");
+      assert.equal(error.requestId, undefined);
+    }
+    assert.equal(gw.calls.length, 1);
+    assert.equal((await anotherEnv(chatBody())).status, 200);
+    assert.equal((await send(chatBody({ model: "hy4" }))).status, 200);
+    now += 59_999;
+    assert.equal((await send(chatBody())).headers.get("retry-after"), "1");
+    assert.equal(gw.calls.length, 3);
+    now++;
+    assert.equal((await send(chatBody())).status, 200);
+    assert.equal(gw.calls.length, 4);
+  } finally { gw.restore(); }
+});
+
+test("a headerless numeric model limit shares backoff; quota and unrelated errors don't", async () => {
+  const send = await loaderFetch(await CloudbaseBridge({}, { rateLimitMaxRetries: 0 }), fakeAuth({ envId: "env-no-hint" }));
+  let error = { code: "EXCEED_QUOTA", message: "quota", requestId: "quota" };
+  const gw = mockGateway(() => Response.json({ error }));
+  try {
+    assert.equal((await send(chatBody())).headers.get("retry-after"), null);
+    error = { code: "OTHER_ERROR", message: "not a rate limit" };
+    assert.equal((await send(chatBody())).status, 502);
+    error = { code: 429, message: "busy", requestId: "numeric" };
+    const limited = await send(chatBody());
+    assert.equal(limited.status, 429);
+    assert.equal((await limited.json()).error.requestId, "numeric");
+    assert.ok(Number(limited.headers.get("retry-after")) > 0);
+    assert.equal((await (await send(chatBody())).json()).error.code, "LOCAL_RATE_LIMIT_COOLDOWN");
+    assert.equal(gw.calls.length, 3);
+  } finally { gw.restore(); }
+});
+
+test("a short hint beyond the invocation deadline returns the original 429, not a timeout", async () => {
+  const send = await loaderFetch(await CloudbaseBridge({}, { timeoutMs: 250 }), fakeAuth({ envId: "env-short-budget" }));
+  const gw = mockGateway(() => Response.json({}, { status: 429, headers: { "Retry-After": "1" } }));
+  try {
+    const result = await send(chatBody());
+    assert.equal(result.status, 429);
+    assert.equal(result.headers.get("retry-after"), "1");
+    assert.equal(gw.calls.length, 1);
+  } finally { gw.restore(); }
 });
 
 test("unknown model ids are rejected locally with 404 (no cloud call)", async () => {
