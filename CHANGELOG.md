@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+- Reasoning levels now fall back to a built-in catalog when a deployed `aiProxy` accepts `reasoning_effort` but does not list levels in its ping reply. This is opt-in (`assumeReasoningLevels`); the default stays strict, so a function that does not advertise levels still answers `400` instead of failing upstream.
+- `ConcurrencyQueue` gives a queued turn up to 45 s for a slot and then fails with `503 CONCURRENCY_BUSY` instead of waiting unbounded. A request that waited minutes and then timed out used to look like an upstream hang.
+- Slow streaming turns open the SSE reply after a 20 s grace window and send a keep-alive empty delta every 10 s, so a gateway with a 30 s first-token budget no longer drops a request that is still generating. Fast turns keep the previous one-shot behaviour, including error status codes; only an already-open slow stream reports failures as an in-band `{"error": ...}` frame.
+
 ## [0.2.16] - 2026-12-17
 
 - Export only the plugin function from the package's public entrypoint, matching the OpenCode 1.x loader contract. The internal test surface remains available only by directly importing `dist/index.js` in the repository; it is not the package entry.

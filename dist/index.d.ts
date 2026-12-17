@@ -71,6 +71,8 @@ interface AuthData {
 }
 interface AccountConfig {
     apiKey: string;
+    /** Advertise catalog reasoning levels when ping reports none (older builds). */
+    assumeReasoningLevels: boolean;
     envId: string;
     functionName: string;
     region: "cn" | "intl";
@@ -108,6 +110,7 @@ interface PluginOptions {
     rateLimitMaxRetries?: number;
     rateLimitBaseDelayMs?: number;
     gatewayBaseUrl?: string;
+    assumeReasoningLevels?: boolean;
 }
 interface ChatCompletionsBody {
     model: unknown;

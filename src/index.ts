@@ -54,6 +54,19 @@ const IMAGE_ENTRY = {
   modalities: { input: ["text"], output: ["text"] },
 };
 const DEFAULT_TIMEOUT_MS = 150_000; // gateway invoke waits for the function; keep above the recommended 120 s function timeout
+/** While aiProxy is still working on the one-shot completion, a streaming
+ * request keeps its SSE connection warm with this interval so the gateway's
+ * first-token budget never expires on a slow turn. */
+const EARLY_STREAM_HEARTBEAT_MS = 10_000;
+/**
+ * How long a streaming turn may stay silent before the plugin opens the SSE
+ * connection itself. Fast turns and every error status keep the original
+ * answer; the window stays well under a gateway's 30 s first-token budget.
+ */
+const EARLY_STREAM_GRACE_MS = 20_000;
+/** A request waiting for a concurrency slot gives up after this long instead of
+ * queueing behind a busy account indefinitely. */
+const QUEUE_WAIT_LIMIT_MS = 45_000;
 // A CloudBase event function takes a synchronous event of up to 6 MB.
 const DEFAULT_MAX_EVENT_BYTES = 6 * 1024 * 1024;
 const SSE_CHUNK_CHARS = 200;
@@ -187,6 +200,8 @@ interface AuthData {
 
 interface AccountConfig {
   apiKey: string;
+  /** Advertise catalog reasoning levels when ping reports none (older builds). */
+  assumeReasoningLevels: boolean;
   envId: string;
   functionName: string;
   region: "cn" | "intl";
@@ -221,6 +236,7 @@ interface PluginOptions {
   rateLimitMaxRetries?: number;
   rateLimitBaseDelayMs?: number;
   gatewayBaseUrl?: string;
+  assumeReasoningLevels?: boolean;
 }
 
 interface ChatCompletionMessage {
@@ -822,6 +838,11 @@ function readMetadataString(metadata: Json | undefined, key: string): string | u
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+function readMetadataBoolean(metadata: Json | undefined, key: string): boolean | undefined {
+  const value = metadata?.[key];
+  return typeof value === "boolean" ? value : undefined;
+}
+
 function resolveAccountConfig(
   auth: AuthData | undefined | null,
   options: PluginOptions | undefined,
@@ -872,6 +893,8 @@ function resolveAccountConfig(
       : 2_500;
 
   const gatewayBaseRaw = readMetadataString(mergedOptions, "gatewayBaseUrl");
+  const assumeReasoningRaw = readMetadataBoolean(mergedOptions, "assumeReasoningLevels");
+  const assumeReasoningLevels = assumeReasoningRaw ?? (typeof process !== "undefined" ? process.env?.CLOUDBASE_BRIDGE_ASSUME_REASONING === "1" : false);
 
   return {
     apiKey,
@@ -883,6 +906,7 @@ function resolveAccountConfig(
     rateLimitMaxRetries,
     rateLimitBaseDelayMs,
     gatewayBaseUrl: gatewayBaseRaw,
+    assumeReasoningLevels,
   };
 }
 
@@ -944,6 +968,13 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** Raised when a request waited longer than the configured budget for a slot. */
+class QueueBusyError extends Error {
+  constructor(readonly limit: number) {
+    super(`no concurrency slot within ${QUEUE_WAIT_LIMIT_MS} ms (limit ${limit})`);
+    this.name = "QueueBusyError";
+  }
+}
 class ConcurrencyQueue {
   private active = 0;
   private readonly waiters: Array<{ grant: () => void; reject: (err: unknown) => void }> = [];
@@ -965,21 +996,40 @@ class ConcurrencyQueue {
     return undefined;
   }
 
-  async run<T>(limit: number, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
+  async run<T>(limit: number, signal: AbortSignal | undefined, task: () => Promise<T>, waitMs = 0): Promise<T> {
     if (signal?.aborted) throw signal.reason ?? new Error("aborted");
     if (this.active >= limit) {
+      if (waitMs <= 0) throw new QueueBusyError(limit);
       await new Promise<void>((resolve, reject) => {
+        let settled = false;
         const waiter = {
           grant: () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
             signal?.removeEventListener("abort", onAbort);
             resolve();
           },
           reject: (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
             signal?.removeEventListener("abort", onAbort);
             reject(err);
           },
         };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          signal?.removeEventListener("abort", onAbort);
+          reject(new QueueBusyError(limit));
+        }, waitMs);
         const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           const idx = this.waiters.indexOf(waiter);
           if (idx >= 0) this.waiters.splice(idx, 1);
           reject(signal?.reason ?? new Error("aborted"));
@@ -1040,7 +1090,7 @@ interface BridgeContext {
   inlineImageEnabled: () => boolean;
 }
 
-async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?: string; headers?: unknown; body?: unknown; signal?: AbortSignal }): Promise<Response> {
+async function bridgeFetchOnce(this: BridgeContext, input: unknown, init?: { method?: string; headers?: unknown; body?: unknown; signal?: AbortSignal }): Promise<Response> {
   const { cfg, log } = this;
   const startedAt = Date.now();
 
@@ -1119,7 +1169,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           if (Array.isArray(ping.models) && !ping.models.includes(model)) {
             return { response: errorResponse(404, `Model ${model} is not allowed by ${functionName}.`, { code: "MODEL_NOT_ALLOWED" }) };
           }
-          if (!reasoningLevels(ping, model).length) {
+          if (!reasoningLevels(ping, model, cfg.assumeReasoningLevels).length) {
             return { response: errorResponse(400, `The deployed ${functionName} does not advertise reasoning controls for ${model}. Update the function or omit the reasoning option.`, { code: "REASONING_UNAVAILABLE" }) };
           }
         } catch (err) {
@@ -1257,11 +1307,19 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           await sleepAbortable(resumeAt - Date.now(), signal);
         } while (Date.now() < resumeAt);
       }
-    });
+    }, QUEUE_WAIT_LIMIT_MS);
     if (outcome.response) return outcome.response;
     functionResult = outcome.functionResult;
   } catch (error) {
     if (init?.signal?.aborted) throw error;
+    if (error instanceof QueueBusyError) {
+      log("warn", `queue busy for ${cfg.maxConcurrency} slots (model=${model}); no request was sent`);
+      return errorResponse(
+        503,
+        `CloudBase Bridge waited ${Math.round(QUEUE_WAIT_LIMIT_MS / 1000)} s for a concurrency slot; no request was sent. Raise options.maxConcurrency or retry.`,
+        { code: "CONCURRENCY_BUSY" },
+      );
+    }
     if (timeoutSignal?.aborted) {
       log("warn", `invoke timeout after ${cfg.timeoutMs} ms (model=${model})`);
       return errorResponse(
@@ -1294,6 +1352,179 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
   // so clients keep seeing the identity they asked for.
   return stream ? sseResponse(completion, rawModel) : jsonCompletionResponse(completion, rawModel);
 }
+/** Reads just enough of the request body to tell a streaming turn apart. */
+function peekStreamRequest(body: unknown): { stream: boolean; model: string } {
+  try {
+    const parsed: unknown = JSON.parse(decodeBody(body));
+    if (!isPlainObject(parsed)) return { stream: false, model: "" };
+    return {
+      stream: parsed.stream === true,
+      model: typeof parsed.model === "string" ? parsed.model : "",
+    };
+  } catch {
+    return { stream: false, model: "" };
+  }
+}
+
+/**
+ * Answers a streaming request before aiProxy finishes: the SSE connection opens
+ * with a role chunk and a keep-alive empty delta every heartbeat, then the
+ * synthesized frames from the one-shot completion follow. A gateway that
+ * measures the first token therefore sees a healthy stream instead of timing
+ * the turn out. Because HTTP 200 is already on the wire, later failures are
+ * reported inside the stream as `{"error": ...}` before `data: [DONE]`.
+ */
+function earlySseResponse(start: () => Promise<Response>, echoModel: string, signal: AbortSignal | undefined): Response {
+  const encoder = new TextEncoder();
+  const base = { id: `chatcmpl-${Date.now().toString(36)}`, created: Math.floor(Date.now() / 1000), model: echoModel };
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let finished = false;
+      const write = (text: string) => {
+        if (finished) return;
+        controller.enqueue(encoder.encode(text));
+      };
+      const send = (frame: Json) => write(`data: ${JSON.stringify(frame)}\n\n`);
+      const heartbeat = setInterval(() => {
+        if (finished) return;
+        try {
+          send(chunkFrame(base, { content: "" }, null));
+        } catch {
+          /* consumer went away; the next read will notice */
+        }
+      }, EARLY_STREAM_HEARTBEAT_MS);
+      const stop = () => clearInterval(heartbeat);
+      const close = () => {
+        if (finished) return;
+        write("data: [DONE]\n\n");
+        finished = true;
+        stop();
+        try {
+          controller.close();
+        } catch {
+          /* already closed */
+        }
+      };
+      const fail = (message: string, code?: string) => {
+        if (finished) return;
+        send({ error: { message, type: "api_error", code: code ?? null } });
+        close();
+      };
+
+      signal?.addEventListener(
+        "abort",
+        () => {
+          finished = true;
+          stop();
+          try {
+            controller.close();
+          } catch {
+            /* already closed */
+          }
+        },
+        { once: true },
+      );
+
+      send(chunkFrame(base, { role: "assistant", content: "" }, null));
+
+      void (async () => {
+        try {
+          const response = await start();
+          const contentType = response.headers.get("content-type") ?? "";
+          if (!response.ok || !contentType.includes("text/event-stream")) {
+            const text = await response.text().catch(() => "");
+            let message = text || `CloudBase Bridge returned HTTP ${response.status}.`;
+            let code: string | undefined;
+            try {
+              const parsed: unknown = JSON.parse(text);
+              if (isPlainObject(parsed) && isPlainObject(parsed.error)) {
+                const envelope = parsed.error as Json;
+                if (typeof envelope.message === "string") message = envelope.message;
+                if (typeof envelope.code === "string") code = envelope.code;
+              }
+            } catch {
+              /* keep the raw body as the message */
+            }
+            fail(message, code);
+            return;
+          }
+          const reader = response.body?.getReader();
+          if (!reader) {
+            fail("CloudBase Bridge returned an empty stream.", "EMPTY_STREAM");
+            return;
+          }
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) break;
+            if (finished) {
+              await reader.cancel().catch(() => undefined);
+              return;
+            }
+            if (next.value) controller.enqueue(next.value);
+          }
+          finished = true;
+          stop();
+          try {
+            controller.close();
+          } catch {
+            /* already closed */
+          }
+        } catch (error) {
+          if (signal?.aborted) {
+            finished = true;
+            stop();
+            try {
+              controller.close();
+            } catch {
+              /* already closed */
+            }
+            return;
+          }
+          fail(error instanceof Error ? error.message : String(error), "EARLY_STREAM_FAILED");
+        }
+      })();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      "x-accel-buffering": "no",
+    },
+  });
+}
+
+/**
+ * Resolves with the real response when it arrives inside the grace window, and
+ * otherwise with an already-open SSE stream that forwards it later (see
+ * earlySseResponse). Only a slow turn changes shape, so quick answers keep
+ * their original status codes and body.
+ */
+async function openWhenSlow(pending: Promise<Response>, echoModel: string, signal: AbortSignal | undefined): Promise<Response> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const grace = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), EARLY_STREAM_GRACE_MS);
+  });
+  try {
+    const response = await Promise.race([pending, grace]);
+    if (response) return response;
+  } finally {
+    clearTimeout(timer);
+  }
+  return earlySseResponse(() => pending, echoModel, signal);
+}
+
+/**
+ * Streaming turns are held for the grace window and only answer early when
+ * they run long; everything else keeps the original one-shot behaviour.
+ */
+function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?: string; headers?: unknown; body?: unknown; signal?: AbortSignal }): Promise<Response> {
+  if (init?.signal?.aborted) return Promise.reject(init.signal.reason ?? new Error("aborted"));
+  const peek = peekStreamRequest(init?.body);
+  if (!peek.stream) return bridgeFetchOnce.call(this, input, init);
+  return openWhenSlow(bridgeFetchOnce.call(this, input, init), peek.model, init?.signal);
+}
 
 /* ------------------------------------------------------------------ *
  * Ping (used by provider.models to refine the per-account list).     *
@@ -1309,9 +1540,27 @@ interface PingResult {
   reasoningLevels?: unknown;
 }
 
-function reasoningLevels(ping: PingResult, model: string): string[] {
-  const levels = isPlainObject(ping.reasoningLevels) ? ping.reasoningLevels[model] : undefined;
-  return Array.isArray(levels) ? levels.filter((l): l is string => ["none", "low", "high", "max"].includes(l)) : [];
+/**
+ * Catalog levels to use when a deployment accepts reasoning options without
+ * advertising `reasoningLevels` on its ping reply (several 1.4.0 builds do).
+ * Off by default: without an answer from the function the plugin keeps the
+ * strict "not advertised, not offered" rule. Enable with the
+ * `assumeReasoningLevels` provider option or CLOUDBASE_BRIDGE_ASSUME_REASONING=1.
+ */
+const FALLBACK_REASONING_LEVELS: Record<string, readonly string[]> = {
+  "deepseek-v4.1-flash": ["none", "low", "high", "max"],
+  "deepseek-v4.1-flash-1017": ["none", "low", "high", "max"],
+  hy4: ["none", "high"],
+  "hy4-flash": ["none", "high"],
+  "hy4-preview": ["none", "high"],
+  hy3: ["none", "low", "high"],
+};
+
+function reasoningLevels(ping: PingResult, model: string, assume = false): string[] {
+  const advertised = isPlainObject(ping.reasoningLevels) ? ping.reasoningLevels[model] : undefined;
+  const levels: readonly unknown[] =
+    Array.isArray(advertised) ? advertised : assume ? (FALLBACK_REASONING_LEVELS[model] ?? []) : [];
+  return levels.filter((l): l is string => typeof l === "string" && ["none", "low", "high", "max"].includes(l));
 }
 
 async function invokePing(cfg: AccountConfig, signal?: AbortSignal): Promise<PingResult> {
@@ -1495,7 +1744,7 @@ export const CloudbaseBridge = async (
           for (const id of pingModels) {
             if (id === IMAGE_MODEL) continue;
             const entry: Json = base[id] ? { ...base[id] } : accountModelEntry(id, base);
-            const levels = reasoningLevels(ping, id);
+            const levels = reasoningLevels(ping, id, cfg.assumeReasoningLevels);
             if (levels.length) {
               if (isPlainObject(entry.capabilities)) entry.capabilities = { ...entry.capabilities, reasoning: true };
               else entry.reasoning = true;
