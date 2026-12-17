@@ -1,11 +1,12 @@
 /**
- * Unit tests for the CloudBase Bridge plugin (built output dist/index.js —
- * the artifact Magpie actually loads).
+ * Unit tests for the CloudBase Bridge plugin. The public artifact Magpie
+ * loads is dist/plugin.js; dist/index.js keeps the internal test surface.
  *
  * Run: npm test  (node --test)
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import * as publicModule from "../dist/plugin.js";
 import * as pluginModule from "../dist/index.js";
 
 const { CloudbaseBridge, _internal, PLUGIN_VERSION } = pluginModule;
@@ -84,9 +85,11 @@ async function loaderFetch(hooks, auth = fakeAuth()) {
 
 /* ---------------- module shape ---------------- */
 
-test("module exports only the plugin function and the _internal object", () => {
-  const exportKeys = Object.keys(pluginModule).sort();
-  assert.deepEqual(exportKeys, ["CloudbaseBridge", "PLUGIN_VERSION", "_internal"]);
+test("public entry exports only the plugin function; internals stay out of it", () => {
+  assert.deepEqual(Object.keys(publicModule).sort(), ["CloudbaseBridge"]);
+  assert.equal(publicModule.CloudbaseBridge, CloudbaseBridge);
+  const internalKeys = Object.keys(pluginModule).sort();
+  assert.deepEqual(internalKeys, ["CloudbaseBridge", "PLUGIN_VERSION", "_internal"]);
   assert.equal(typeof CloudbaseBridge, "function");
   assert.equal(typeof _internal, "object");
   assert.ok(!("server" in _internal), "_internal must not look like a { server } export");

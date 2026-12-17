@@ -3,7 +3,7 @@
  * check-plugin.mjs — simulates how Magpie loads a plugin (mirroring
  * `bun scripts/check.mjs` from the magpie-community/plugins repo):
  *
- *   1. import the built entry (dist/index.js) the way the plugin host does;
+ *   1. import the public built entry (dist/plugin.js) the way the plugin host does;
  *   2. assert the module export shape (no stray exported functions);
  *   3. call the plugin function with a minimal OpenCode PluginInput;
  *   4. exercise the `config`, `auth` (methods/loader) and `provider` hooks
@@ -16,7 +16,7 @@
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import * as pluginModule from "../dist/index.js";
+import * as pluginModule from "../dist/plugin.js";
 
 const { CloudbaseBridge } = pluginModule;
 const TEST_KEY = "sandbox-key-never-real";
@@ -90,14 +90,13 @@ function startMockGateway() {
   });
 }
 
-console.log("check-plugin: loading dist/index.js like the magpie host would");
+console.log("check-plugin: loading dist/plugin.js like the plugin host would");
 
 // 1. Module export shape — every exported function is treated as a plugin.
-ok("module exports only the plugin entry (+ _internal, PLUGIN_VERSION)", () => {
+ok("public module exports only the plugin entry", () => {
   const keys = Object.keys(pluginModule).sort();
-  assert.deepEqual(keys, ["CloudbaseBridge", "PLUGIN_VERSION", "_internal"]);
+  assert.deepEqual(keys, ["CloudbaseBridge"]);
   assert.equal(typeof pluginModule.CloudbaseBridge, "function");
-  assert.equal(typeof pluginModule._internal, "object");
 });
 
 // Minimal PluginInput with a log sink.

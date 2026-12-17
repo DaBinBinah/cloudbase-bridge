@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.16] - 2026-12-17
+
+- Export only the plugin function from the package's public entrypoint, matching the OpenCode 1.x loader contract. The internal test surface remains available only by directly importing `dist/index.js` in the repository; it is not the package entry.
+- Clarify in package metadata that the bridge is unofficial, feature availability depends on the deployed function and options, and CloudBase quota/billing rules apply.
+
 ## [0.2.15] - 2026-12-01
 
 - Preserve model HTTP 429 (including numeric codes) and its request ID. Do not retry quota exhaustion or unrelated errors.
