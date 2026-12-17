@@ -126,9 +126,9 @@ test("each advertised effort reaches generateText; omitted controls leave the SD
   assert.deepEqual(sdkInput("hy4", { reasoning_effort: "no_think" }).thinking, { type: "disabled" });
 });
 
-test("reject unsupported or contradictory settings before calling the model", async t => {
-  const send = t.mock.fn();
-  aiProxy._callModelOverride = send;
+test("reject unsupported or contradictory settings before calling the model", async () => {
+  let calls = 0;
+  aiProxy._callModelOverride = async () => { calls++; };
   try {
     for (const options of [{ reasoning_effort: "low" }, { reasoning_effort: {} }, { reasoning_effort: 1 },
       { thinking: { type: "adaptive" } }, { thinking: "false" },
@@ -137,7 +137,7 @@ test("reject unsupported or contradictory settings before calling the model", as
       const r = await aiProxy.main({ model: "hy4", messages: [{ role: "user", content: "hi" }], ...options });
       assert.equal(r.error.code, "INVALID_REQUEST");
     }
-    assert.equal(send.mock.callCount(), 0);
+    assert.equal(calls, 0);
   } finally { delete aiProxy._callModelOverride; }
 });
 

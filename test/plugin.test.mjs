@@ -599,9 +599,10 @@ test("rate-limited capability probes share a cooldown across models and discover
   }
 });
 
-test("queued and new requests share a model cooldown across loaders, not environments or models", async (t) => {
+test("queued and new requests share a model cooldown across loaders, not environments or models", async () => {
   let now = Date.now();
-  t.mock.method(Date, "now", () => now);
+  const realNow = Date.now;
+  Date.now = () => now;
   const hooks = await CloudbaseBridge({});
   const env = fakeAuth({ envId: "env-queue-cooldown" });
   const send = await loaderFetch(hooks, env);
@@ -629,7 +630,7 @@ test("queued and new requests share a model cooldown across loaders, not environ
     now++;
     assert.equal((await send(chatBody())).status, 200);
     assert.equal(gw.calls.length, 4);
-  } finally { gw.restore(); }
+  } finally { Date.now = realNow; gw.restore(); }
 });
 
 test("a headerless numeric model limit shares backoff; quota and unrelated errors don't", async () => {
