@@ -7,28 +7,36 @@ const { main } = require("../cloudfunctions/unified-entry.cjs");
 const image = require("../cloudfunctions/generateImage/index.js");
 const chat = require("../cloudfunctions/aiProxy/index.js");
 
-test("unified ping only adds the capability; legacy chat events still reach chat", async t => {
+test("unified ping only adds the capability; legacy chat events still reach chat", async () => {
   const ping = await main({ action: "ping" });
   assert.equal(ping.service, "aiProxy");
   assert.ok(ping.models.includes("hy4"));
   assert.equal(ping.capabilities.generateImage, true);
   const answer = { completion: { choices: [{ message: { content: "OK" } }] } };
-  const send = t.mock.method(chat, "main", async () => answer);
-  for (const event of [{ messages: [] }, { action: "chat", prompt: "not an image", messages: [] }]) {
-    const ctx = { requestId: "test" };
-    assert.equal(await main(event, ctx), answer);
-    assert.deepEqual(send.mock.calls.at(-1).arguments, [event, ctx]);
-  }
+  const originalMain = chat.main;
+  const calls = [];
+  chat.main = async (...args) => { calls.push(args); return answer; };
+  try {
+    for (const event of [{ messages: [] }, { action: "chat", prompt: "not an image", messages: [] }]) {
+      const ctx = { requestId: "test" };
+      assert.equal(await main(event, ctx), answer);
+      assert.deepEqual(calls.at(-1), [event, ctx]);
+    }
+  } finally { chat.main = originalMain; }
 });
 
-test("unified checkImage and generateImage forward exactly one image event", async t => {
+test("unified checkImage and generateImage forward exactly one image event", async () => {
   const result = { ok: false, code: "TEST" };
-  const send = t.mock.method(image, "main", async () => result);
+  const originalMain = image.main;
+  const calls = [];
+  image.main = async (...args) => { calls.push(args); return result; };
   const prompt = "A banner, aspect ratio 5:2";
-  for (const action of ["checkImage", "generateImage"]) {
-    assert.equal(await main({ action, prompt, messages: [], tools: [] }), result);
-  }
-  assert.deepEqual(send.mock.calls.map(c => c.arguments), [[{ action: "check", prompt }], [{ prompt }]]);
-  assert.ok((await main({ prompt })).error);
-  assert.equal(send.mock.callCount(), 2);
+  try {
+    for (const action of ["checkImage", "generateImage"]) {
+      assert.equal(await main({ action, prompt, messages: [], tools: [] }), result);
+    }
+    assert.deepEqual(calls, [[{ action: "check", prompt }], [{ prompt }]]);
+    assert.ok((await main({ prompt })).error);
+    assert.equal(calls.length, 2);
+  } finally { image.main = originalMain; }
 });

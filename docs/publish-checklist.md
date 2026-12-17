@@ -20,7 +20,7 @@ them:
 - [ ] **`repository` points at this repo** — once pushed, npm-installed
       users get releases; otherwise Magpie installs the repo code as-is.
 - [ ] **`magpie` metadata** — `name` ("CloudBase Bridge"), `summary.en` /
-      `summary.zh`, `icon` (inline SVG data URI), `maxConcurrency: 4` — all
+      `summary.zh`, `icon` (inline SVG data URI), `maxConcurrency: 1` — all
       present. Note: card name/summary coming from the package itself are
       labeled “包自己的话” (nobody reviewed them).
 - [ ] **LICENSE file** — MIT at the root (GitHub derives the license from it).

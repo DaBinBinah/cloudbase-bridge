@@ -97,6 +97,18 @@ wrong-type API Key (`PERMISSION_DENIED`), or an intercepted call
 ## 5. Timeouts
 
 **Which timeout fired?**
+- A Magpie `502` saying the **whole output was spent on reasoning** is not a
+  timeout. From `aiProxy` 1.3.2, a DeepSeek `length` reply with only reasoning
+  (no answer or tool calls) gets one more attempt with thinking disabled.
+  This is a second billable model call with the original per-call token cap;
+  usage on success includes both. Set `AI_PROXY_REASONING_RECOVERY=off` to
+  require the original reasoning mode or a strict single-call budget.
+- `ESOCKETTIMEDOUT` (HTTP 502) at roughly 15 s in `aiProxy` logs — older
+  chat functions use the Node SDK's default socket timeout. Redeploy the
+  matching chat-only or unified `aiProxy` with version 1.3.1 or later;
+  confirm with `{"action":"ping"}`. Chat now waits up to 90 s for upstream
+  socket activity. Increasing the function timeout alone or updating the
+  Magpie plugin does not change the SDK in an already deployed function.
 - Error code `INVOKE_TIMEOUT` (HTTP 504) — the **plugin** gave up waiting for
   the gateway (default 150 s). Raise the option `timeoutMs` — but first fix
   the function timeout, which is usually the real bottleneck.
@@ -112,20 +124,18 @@ completion inside one function invocation. Very long outputs may still hit
 the 120 s ceiling; use a faster model (`deepseek-v4.1-flash`) or trim
 context.
 
-## 6. Quota / concurrency (HTTP 429: `EXCEED_TOKEN_QUOTA_LIMIT`, `EXCEED_CONCURRENT_REQUEST_LIMIT`, `FUNCTIONS_EXCEED_RESOURCE_LIMIT`)
+## 6. Quota / concurrency (HTTP 429)
 
 **Meaning.**
 - `EXCEED_TOKEN_QUOTA_LIMIT` — the AI quota is exhausted (gift pack used up
   or expired — the growth-plan grant lasts 6 months — or you're now billing
   an empty Token Credits pack).
-- The concurrency codes — too many simultaneous function/model calls.
+- `EXCEED_CONCURRENT_REQUEST_LIMIT` — too many simultaneous requests. This is not a token balance or timeout error.
+- If `aiProxy` reports only `The model call failed (429)`, the SDK hasn't identified the limit. Plugin 0.2.12 can misreport this as HTTP 502. In CloudBase logs, find the model trace for the failed invocation time and model, then match its **model requestId** to the `accesslog` entry to read `code`. The function request ID is separate.
 
 **Fix.**
-- Buy/renew the Token resource pack (or re-check the growth-plan activity
-  terms), or switch to a model you still have quota for.
-- Lower `magpie.maxConcurrency` for the provider (the plugin suggests 4) in
-  its Magpie settings, or throttle your agents.
-- 429 tells Magpie's failover to try your next account/model automatically.
+- For a confirmed quota error, check the billed plan and its balance. A bare 429 is not evidence that you need to buy tokens.
+- For a concurrency error, set the CloudBase account's concurrency to **1** in Magpie so requests wait their turn. If multiple gateways or clients use the same environment, their in-flight calls still add up; one gateway's queue cannot serialize the others.
 
 ## 7. `INVALID_FUNCTION_JSON` / `INVALID_FUNCTION_RESPONSE` (HTTP 502)
 

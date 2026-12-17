@@ -4,17 +4,31 @@
 
 <p align="center">[English](README.md) | [简体中文](README.zh-CN.md) · **GitHub**：[DaBinBinah/cloudbase-bridge](https://github.com/DaBinBinah/cloudbase-bridge)</p>
 
-通过你自己部署的 `aiProxy` 云函数，把腾讯云开发 CloudBase 模型接入 [Magpie](https://usemagpie.ai)，作为 OpenAI 兼容供应商使用。
+一句话：把腾讯云开发 CloudBase 的模型接进 [Magpie](https://usemagpie.ai)。
 
-> 社区项目：和 Magpie、腾讯云都没有关系，也没有经过 Magpie 官方审核或收录。
+你在自己的 CloudBase 环境里放一个 `aiProxy` 小云函数，Magpie 就能把混元、DeepSeek 这些模型提供给各种 AI 客户端。对客户端来说，它就像一个普通的 OpenAI 兼容接口。
 
-## 思考等级（0.2.12 起，可选）
+> 社区项目：不是腾讯或 Magpie 的官方项目。云函数和 API Key 都在你自己的账号里。
 
-**只想照常聊天？什么都不用改。** 老用户（包括 `0.2.4`）不必升级或勾选思考档位。聊天请求不带思考参数时，插件不添加，模型按自己的默认方式回答。
+## 先别被名词吓到
 
-**想让 DSH 控制思考？** 在实际提供服务的那台 Magpie 更新 CloudBase Bridge，部署本版[合并云函数 ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.12/aiProxy-unified-with-deps.zip)。在 `aiProxy` 运行 `{"action":"ping"}`，确认返回 `reasoningLevels`，再在 Magpie 点「重新获取模型」。已经部署过思考测试包且 `ping` 返回对应档位的，不用重复部署。
+其实就三步：
 
-以 `hy4-flash` 为例：在 Magpie 模型设置里勾「不思考」和「高」，是**让用户可以选**，不是把两档同时打开。在 DSH 选 **Off** 会明确要求模型关闭思考；选 **High** 会要求它深度思考。同一道题两档可能答得一样，区别看有没有返回思考内容。**在 Magpie 关闭思考等级**则是不传档位，不是要求模型关闭思考；`hy4-flash` 默认按高档回答。
+1. 下载最新的 [aiProxy 云函数 ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.15/aiProxy-unified-with-deps.zip)，在 CloudBase 里上传一次；
+2. 在 Magpie 里安装这个插件，填环境 ID 和 API Key；
+3. 在 Cherry Studio、DSH 或其他 agent 里选用 `cloudbase/...` 模型。
+
+只想聊天的话，到这里就够了。图片输入、生图、思考档位都是可选项，后面用到哪项再看哪项。
+
+## 思考档位（0.2.12 起，可选）
+
+**只想照常聊天？这一节可以先跳过。** 聊天请求不带思考参数时，插件不会自己加，模型按自己的默认方式回答。
+
+**想让客户端手动选档位？** 先更新插件，然后在 `aiProxy` 运行 `{"action":"ping"}`。如果结果里没有 `reasoningLevels`，就部署最新的[合并云函数 ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.15/aiProxy-unified-with-deps.zip)，再回 Magpie 点「重新获取模型」。
+
+Cherry Studio 检测时报 `REASONING_UNAVAILABLE`，大多不是 key 错了，而是这个环境里的 `aiProxy` 还是旧版。升级函数后再试；暂时不想用档位，也可以在 Magpie 关闭对应模型的 reasoning 转发。
+
+在 Magpie 模型设置里勾选档位，是「允许用户选」，不是把几档同时打开。DSH 里选 **Off** 是明确要求不思考，选 **High** 是请求高档思考。同一道题两档可能答得一样，区别看有没有返回思考内容。在 Magpie 关闭档位转发则是不传参数，不等同于关闭模型自己的默认思考。
 
 | 模型 | 提供给客户端的档位 |
 |---|---|
@@ -53,7 +67,7 @@ Agent ─► magpie 网关 ─► 插件 ── POST /v1/functions/aiProxy ─�
 
 **DSH 生图（插件 0.2.9 起支持，默认关闭）：** 只用聊天的用户，包括仍在用 0.2.4 的用户，都不用改配置、升级插件或重新部署。
 
-1. **新用户只部署一个 `aiProxy`**：下载[聊天＋生图合并 ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.12/aiProxy-unified-with-deps.zip)，上传到普通云函数 `aiProxy`（Node.js 20、`index.main`、关闭自动安装依赖，生图建议超时 600 秒）。在函数测试中执行 `{"action":"checkImage","prompt":"画猫，2K，5:2"}`，应返回 `requestedSize: "2560x1024"`、`modelCalled: false`；不指定比例和分辨率时默认 `1024x1024`。
+1. **新用户只部署一个 `aiProxy`**：下载[聊天＋生图合并 ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.15/aiProxy-unified-with-deps.zip)，上传到普通云函数 `aiProxy`（Node.js 20、`index.main`、关闭自动安装依赖，生图建议超时 600 秒）。在函数测试中执行 `{"action":"checkImage","prompt":"画猫，2K，5:2"}`，应返回 `requestedSize: "2560x1024"`、`modelCalled: false`；不指定比例和分辨率时默认 `1024x1024`。
 2. 在 Magpie 插件选项中打开「启用 DSH 生图」，在 DSH 选择 `cloudbase/hy-image-v3.5-preview`，输入文字提示词。
 3. 从 0.2.10 起，DSH 网页版的新回复直接显示图片，也可点「打开原图」另存。如果仍只看到网址，打开 Magpie 插件选项「始终显示图片预览」并保存；即使请求不带 DSH 标记，插件也会返回 Markdown 图片。此开关影响所有经该配置生图的客户端，不改变聊天或旧回复。需要原始 HTTPS 链接的非 DSH 客户端请保持此项关闭。
 
@@ -75,7 +89,7 @@ Agent ─► magpie 网关 ─► 插件 ── POST /v1/functions/aiProxy ─�
 
 ## 部署 aiProxy
 
-需要聊天和生图时，使用上面的[合并 ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.12/aiProxy-unified-with-deps.zip) 即可。**以下 CLI 仅部署聊天／看图函数，不要用它覆盖合并包。** [聊天函数操作指南](cloudfunctions/aiProxy/README.md)：
+需要聊天和生图时，使用上面的合并 ZIP 即可。**以下 CLI 仅部署聊天／看图函数，不要用它覆盖合并包。** [聊天函数操作指南](cloudfunctions/aiProxy/README.md)：
 
 ```bash
 cp cloudbaserc.example.json cloudbaserc.json   # 把 envId 改成你的
@@ -131,6 +145,8 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 ## 出错了怎么办
 
 错误会以 OpenAI 风格的 `{ error: { message, code } }` 返回，message 里通常已经写清原因。常见的几种：`FUNCTIONS_NOT_FOUND`（函数没部署或环境不对）、`AI_CHANNEL_NOT_ALLOWED`（函数必须走 Node SDK 调模型）、`AI_MODEL_NOT_SUPPORTED`（你的环境不支持这个模型）、401 `PERMISSION_DENIED`（API Key 不对或类型不对）、超时、`EXCEED_TOKEN_QUOTA_LIMIT`（额度用完或过期）。逐条的排查办法见 [`docs/troubleshooting.md`](docs/troubleshooting.md)。
+
+遇到临时 `429`，插件优先采用腾讯给的等待时间，没有提示才自行退避。例如腾讯要求等 60 秒，插件会立即返回 `429`；即使 DSH 一秒后又试，同一插件进程也会在本地告诉它「还要等约 59 秒」，不会再调用这个环境的同一模型。冷却到期自动恢复；不同 Magpie 实例不共享冷却。新账号建议并发为 `1`，不是提高腾讯配额。仅为限流保护，更新插件就行。需要 DeepSeek 补答修复时再部署 `aiProxy` 1.3.3。
 
 ## 已知限制
 
