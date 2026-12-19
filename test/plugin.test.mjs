@@ -1408,3 +1408,98 @@ test("isCodexConversation and sniffImageExtension", () => {
   assert.equal(_internal.sniffImageExtension(new TextEncoder().encode("RIFF\0\0\0\0WEBPVP8 ")), "webp");
   assert.equal(_internal.sniffImageExtension(new TextEncoder().encode("<html>")), null);
 });
+
+/* ---------------- 0.2.19: queue fairness and tool trimming ---------------- */
+
+test("429 backoff releases the slot so other models keep moving", async () => {
+  const send = await loaderFetch(await CloudbaseBridge({}, { rateLimitMaxRetries: 1, rateLimitBaseDelayMs: 120 }), fakeAuth({ envId: "env-backoff-slot" }));
+  const order = [];
+  let hy3Calls = 0;
+  const gw = mockGateway(async (_url, init) => {
+    const { model } = JSON.parse(init.body);
+    if (model === "hy3" && ++hy3Calls === 1) {
+      order.push("hy3:429");
+      return Response.json({ error: { code: "UPSTREAM_ERROR", message: "The model call failed (429)." } });
+    }
+    order.push(`${model}:ok`);
+    return Response.json(aiProxyCompletion());
+  });
+  try {
+    const first = send(chatBody());
+    await new Promise(r => setTimeout(r, 20));
+    const other = await send(chatBody({ model: "hy4-flash" }));
+    assert.equal(other.status, 200);
+    assert.equal((await first).status, 200);
+    assert.deepEqual(order, ["hy3:429", "hy4-flash:ok", "hy3:ok"], "hy4-flash must not wait for hy3's backoff");
+  } finally { gw.restore(); }
+});
+
+test("image generation has its own lane and does not block chat", async () => {
+  const send = await loaderFetch(await CloudbaseBridge({}, { image_generation: true }), fakeAuth({ envId: "env-image-lane" }));
+  const order = [];
+  const gw = mockGateway(async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.action === "ping") return Response.json({ ok: true, models: ["hy3"] });
+    if (String(url).endsWith("/generateImage")) {
+      await new Promise(r => setTimeout(r, 150));
+      order.push("image");
+      return Response.json({ url: "https://example.org/o.png" });
+    }
+    order.push("chat");
+    return Response.json(aiProxyCompletion());
+  });
+  try {
+    const image = send(chatBody({ model: IMAGE_MODEL }));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal((await send(chatBody())).status, 200);
+    assert.equal((await image).status, 200);
+    assert.deepEqual(order, ["chat", "image"]);
+  } finally { gw.restore(); }
+});
+
+test("requests that wait too long for a slot fail fast with 429 and are never sent", async () => {
+  const send = await loaderFetch(await CloudbaseBridge({}, { queueTimeoutMs: 50 }), fakeAuth({ envId: "env-queue-timeout" }));
+  const gw = mockGateway(async () => {
+    await new Promise(r => setTimeout(r, 200));
+    return Response.json(aiProxyCompletion());
+  });
+  try {
+    const slow = send(chatBody());
+    const waited = await send(chatBody({ model: "hy4-flash" }));
+    assert.equal(waited.status, 429);
+    assert.equal(waited.headers.get("retry-after"), "10");
+    assert.equal((await waited.json()).error.code, "LOCAL_QUEUE_BUSY");
+    assert.equal((await slow).status, 200);
+    assert.equal(gw.calls.length, 1);
+    assert.equal((await send(chatBody())).status, 200, "the queue recovers after a timeout");
+  } finally { gw.restore(); }
+});
+
+test("more than 128 tools are trimmed, keeping the forced and already-used tools", async () => {
+  const send = await loaderFetch(await CloudbaseBridge({}), fakeAuth({ envId: "env-tools" }));
+  const tool = name => ({ type: "function", function: { name, parameters: { type: "object", properties: {} } } });
+  const tools = [{ type: "custom", name: "apply_patch" }, ...Array.from({ length: 150 }, (_, i) => tool(`t${i}`)), tool("t0")];
+  const messages = [
+    { role: "user", content: "hi" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "t140", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: "done" },
+  ];
+  const gw = mockGateway(async () => Response.json(aiProxyCompletion()));
+  try {
+    const toolChoice = { type: "function", function: { name: "t149" } };
+    assert.equal((await send(chatBody({ tools, tool_choice: toolChoice, messages }))).status, 200);
+    const event = JSON.parse(gw.calls[0].init.body);
+    const names = event.tools.map(t => t.function.name);
+    assert.equal(names.length, 128);
+    assert.equal(new Set(names).size, 128);
+    assert.ok(names.includes("t149") && names.includes("t140"));
+    assert.deepEqual(names.slice(0, 3), ["t0", "t1", "t2"], "original order is kept");
+    assert.deepEqual(event.toolChoice, toolChoice);
+    assert.equal((await send(chatBody({ tools: tools.slice(1, 11) }))).status, 200);
+    assert.equal(JSON.parse(gw.calls[1].init.body).tools.length, 10, "small tool lists pass through");
+    assert.equal((await send(chatBody({ tools: [tools[0]], tool_choice: "auto" }))).status, 200);
+    const onlyInvalid = JSON.parse(gw.calls[2].init.body);
+    assert.equal(onlyInvalid.tools, undefined);
+    assert.equal(onlyInvalid.toolChoice, undefined);
+  } finally { gw.restore(); }
+});

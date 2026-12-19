@@ -30,7 +30,7 @@
  * - `dist/` must be committed so the GitHub-topic discovery path can load
  *   the plugin straight from the repository.
  */
-export declare const PLUGIN_VERSION: "0.2.18";
+export declare const PLUGIN_VERSION: "0.2.19";
 /**
  * Model catalog (text chat models).
  *
@@ -78,6 +78,7 @@ interface AccountConfig {
     maxConcurrency: number;
     rateLimitMaxRetries: number;
     rateLimitBaseDelayMs: number;
+    queueTimeoutMs: number;
     gatewayBaseUrl?: string;
 }
 interface PluginInput {
@@ -110,6 +111,8 @@ interface PluginOptions {
     maxConcurrency?: number;
     rateLimitMaxRetries?: number;
     rateLimitBaseDelayMs?: number;
+    /** Max time a request waits for a free slot before failing fast with 429 (0 = no limit). */
+    queueTimeoutMs?: number;
     gatewayBaseUrl?: string;
 }
 interface ChatCompletionsBody {
@@ -266,7 +269,7 @@ export declare const CloudbaseBridge: (input?: PluginInput, options?: PluginOpti
     };
 }>;
 export declare const _internal: {
-    PLUGIN_VERSION: "0.2.18";
+    PLUGIN_VERSION: "0.2.19";
     PROVIDER_ID: string;
     DEFAULT_FUNCTION_NAME: string;
     DEFAULT_TIMEOUT_MS: number;

@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.19] - 2026-12-19
+
+- Long sessions no longer stall behind one request. During a 429 backoff the plugin releases its concurrency slot, so requests for other models keep moving; the cooldown is still recorded before the slot is released.
+- Image generation runs in its own lane, so a 20-second generation never blocks chat.
+- New `queueTimeoutMs` option (default 90 s, `0` = unlimited). A request that cannot get a slot in time returns `429 LOCAL_QUEUE_BUSY` with `Retry-After` and is never sent, instead of spinning indefinitely.
+- Codex chat no longer fails with `event.tools must be an array of at most 128 function tools`. The plugin drops invalid or duplicate tools and, above 128, keeps the forced tool and tools already used in the conversation, then the rest in order. No function redeploy is needed.
+
 ## [0.2.18] - 2026-12-19
 
 - New plugin icon on Magpie's Plugins page.

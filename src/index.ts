@@ -36,7 +36,7 @@
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
 
-export const PLUGIN_VERSION = "0.2.18" as const;
+export const PLUGIN_VERSION = "0.2.19" as const;
 
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
@@ -62,6 +62,11 @@ const DEFAULT_TIMEOUT_MS = 150_000; // gateway invoke waits for the function; ke
 // A CloudBase event function takes a synchronous event of up to 6 MB.
 const DEFAULT_MAX_EVENT_BYTES = 6 * 1024 * 1024;
 const SSE_CHUNK_CHARS = 200;
+/** A request that cannot get a slot within this window fails fast instead of spinning. */
+const DEFAULT_QUEUE_TIMEOUT_MS = 90_000;
+/** Upstream limit enforced by aiProxy; extra tools are trimmed here so no redeploy is needed. */
+const MAX_FORWARDED_TOOLS = 128;
+const MAX_TOOL_NAME_LENGTH = 128;
 const USER_AGENT = `opencode-cloudbase-bridge/${PLUGIN_VERSION}`;
 
 const GATEWAY_SUFFIX_CN = ".api.tcloudbasegateway.com";
@@ -199,6 +204,7 @@ interface AccountConfig {
   maxConcurrency: number;
   rateLimitMaxRetries: number;
   rateLimitBaseDelayMs: number;
+  queueTimeoutMs: number;
   gatewayBaseUrl?: string; // advanced/testing override
 }
 
@@ -228,6 +234,8 @@ interface PluginOptions {
   maxConcurrency?: number;
   rateLimitMaxRetries?: number;
   rateLimitBaseDelayMs?: number;
+  /** Max time a request waits for a free slot before failing fast with 429 (0 = no limit). */
+  queueTimeoutMs?: number;
   gatewayBaseUrl?: string;
 }
 
@@ -553,6 +561,44 @@ function mapFunctionError(
  * Chat Completions <-> aiProxy adapters.                             *
  * ------------------------------------------------------------------ */
 
+function toolName(tool: unknown): string | null {
+  const fn = isPlainObject(tool) && tool.type === "function" && isPlainObject(tool.function) ? tool.function : null;
+  const name = fn && typeof fn.name === "string" ? fn.name : "";
+  return name.length > 0 && name.length <= MAX_TOOL_NAME_LENGTH ? name : null;
+}
+
+/**
+ * Keep at most MAX_FORWARDED_TOOLS valid function tools. Agents such as Codex
+ * can offer more (built-ins plus many MCP tools); rejecting the whole turn
+ * would make chat unusable, so keep the forced tool and tools already used in
+ * this conversation first, then the rest in their original order.
+ */
+function selectTools(tools: unknown[], toolChoice: unknown, messages: unknown[]): unknown[] {
+  const byName = new Map<string, unknown>();
+  for (const tool of tools) {
+    const name = toolName(tool);
+    if (name && !byName.has(name)) byName.set(name, tool);
+  }
+  if (byName.size <= MAX_FORWARDED_TOOLS) return [...byName.values()];
+  const preferred = new Set<string>();
+  if (isPlainObject(toolChoice) && isPlainObject(toolChoice.function) && typeof toolChoice.function.name === "string") {
+    preferred.add(toolChoice.function.name);
+  }
+  for (let i = messages.length - 1; i >= 0; --i) {
+    const m = messages[i];
+    if (!isPlainObject(m) || !Array.isArray(m.tool_calls)) continue;
+    for (const call of m.tool_calls) {
+      if (isPlainObject(call) && isPlainObject(call.function) && typeof call.function.name === "string") preferred.add(call.function.name);
+    }
+  }
+  const keep = new Set([...preferred].filter(name => byName.has(name)).slice(0, MAX_FORWARDED_TOOLS));
+  for (const name of byName.keys()) {
+    if (keep.size >= MAX_FORWARDED_TOOLS) break;
+    keep.add(name);
+  }
+  return [...byName].filter(([name]) => keep.has(name)).map(([, tool]) => tool);
+}
+
 function buildInvokeEvent(body: ChatCompletionsBody, model: string): Json {
   const event: Json = { action: "chat", model, messages: body.messages };
   if (body.reasoning_effort != null) event.reasoning_effort = body.reasoning_effort;
@@ -568,9 +614,12 @@ function buildInvokeEvent(body: ChatCompletionsBody, model: string): Json {
     event.maxTokens = maxTokens;
   }
   if (Array.isArray(body.tools) && body.tools.length > 0) {
-    event.tools = body.tools;
-    if (body.tool_choice !== undefined && body.tool_choice !== null) {
-      event.toolChoice = body.tool_choice;
+    const tools = selectTools(body.tools, body.tool_choice, body.messages);
+    if (tools.length > 0) {
+      event.tools = tools;
+      if (body.tool_choice !== undefined && body.tool_choice !== null) {
+        event.toolChoice = body.tool_choice;
+      }
     }
   }
   return event;
@@ -994,6 +1043,12 @@ function resolveAccountConfig(
       ? Math.floor(baseDelayRaw)
       : 2_500;
 
+  const queueTimeoutRaw = mergedOptions.queueTimeoutMs;
+  const queueTimeoutMs =
+    typeof queueTimeoutRaw === "number" && Number.isFinite(queueTimeoutRaw) && queueTimeoutRaw >= 0 && queueTimeoutRaw <= 600_000
+      ? Math.floor(queueTimeoutRaw)
+      : DEFAULT_QUEUE_TIMEOUT_MS;
+
   const gatewayBaseRaw = readMetadataString(mergedOptions, "gatewayBaseUrl");
 
   return {
@@ -1005,6 +1060,7 @@ function resolveAccountConfig(
     maxConcurrency,
     rateLimitMaxRetries,
     rateLimitBaseDelayMs,
+    queueTimeoutMs,
     gatewayBaseUrl: gatewayBaseRaw,
   };
 }
@@ -1088,26 +1144,34 @@ class ConcurrencyQueue {
     return undefined;
   }
 
-  async run<T>(limit: number, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
+  async run<T>(limit: number, signal: AbortSignal | undefined, task: () => Promise<T>, maxWaitMs = 0): Promise<T> {
     if (signal?.aborted) throw signal.reason ?? new Error("aborted");
     if (this.active >= limit) {
       await new Promise<void>((resolve, reject) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const settle = () => {
+          if (timer !== undefined) clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const leave = (err: unknown) => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          settle();
+          reject(err);
+        };
         const waiter = {
           grant: () => {
-            signal?.removeEventListener("abort", onAbort);
+            settle();
             resolve();
           },
           reject: (err: unknown) => {
-            signal?.removeEventListener("abort", onAbort);
+            settle();
             reject(err);
           },
         };
-        const onAbort = () => {
-          const idx = this.waiters.indexOf(waiter);
-          if (idx >= 0) this.waiters.splice(idx, 1);
-          reject(signal?.reason ?? new Error("aborted"));
-        };
+        const onAbort = () => leave(signal?.reason ?? new Error("aborted"));
         signal?.addEventListener("abort", onAbort, { once: true });
+        if (maxWaitMs > 0) timer = setTimeout(() => leave(new QueueTimeoutError(maxWaitMs)), maxWaitMs);
         this.waiters.push(waiter);
       });
     } else {
@@ -1126,10 +1190,17 @@ class ConcurrencyQueue {
   }
 }
 
+class QueueTimeoutError extends Error {
+  constructor(readonly waitedMs: number) {
+    super(`waited ${waitedMs} ms for a free slot`);
+  }
+}
+
 const accountQueues = new Map<string, ConcurrencyQueue>();
 
-function getAccountQueue(cfg: AccountConfig): ConcurrencyQueue {
-  const key = `${cfg.envId}:${invokeUrl(cfg)}`;
+/** Image generation gets its own lane so a 20 s generation never stalls chat. */
+function getAccountQueue(cfg: AccountConfig, lane: "chat" | "image" = "chat"): ConcurrencyQueue {
+  const key = `${cfg.envId}:${invokeUrl(cfg)}${lane === "image" ? ":image" : ""}`;
   let queue = accountQueues.get(key);
   if (!queue) {
     queue = new ConcurrencyQueue();
@@ -1225,20 +1296,25 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
     );
   }
 
-  const queue = getAccountQueue(cfg);
+  const queue = getAccountQueue(cfg, isImage ? "image" : "chat");
   let functionName = cfg.functionName;
   let functionResult: unknown;
   let timeoutSignal: AbortSignal | undefined;
+  let signal: AbortSignal | undefined;
+  let deadline = 0;
+  let payload = "";
 
-  try {
-    const outcome = await queue.run(cfg.maxConcurrency, init?.signal, async () => {
+  type Attempt = { response?: Response; functionResult?: unknown; requestId?: string; retryable429?: { retryAfterMs: number | null; response: Response }; delayMs?: number };
+
+  /** Runs once, inside the first slot: timeout, capability probes and payload. */
+  const prepare = async (): Promise<Attempt | null> => {
       const cooling = queue.cooldown(model);
       if (cooling) return { response: cooling };
       // Start the invocation timeout only after acquiring a concurrency slot so
       // queued requests do not spend their timeout budget waiting in line.
-      const deadline = Date.now() + cfg.timeoutMs;
+      deadline = Date.now() + cfg.timeoutMs;
       timeoutSignal = AbortSignal.timeout(cfg.timeoutMs);
-      const signal = combineSignals(init?.signal, timeoutSignal);
+      signal = combineSignals(init?.signal, timeoutSignal);
 
       if (!isImage && (event.reasoning_effort != null || event.thinking != null)) {
         try {
@@ -1273,7 +1349,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
         }
       }
 
-      const payload = JSON.stringify(event);
+      payload = JSON.stringify(event);
       const payloadBytes = new TextEncoder().encode(payload).byteLength;
       if (payloadBytes > DEFAULT_MAX_EVENT_BYTES) {
         return {
@@ -1286,8 +1362,10 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
       }
 
       log("debug", `invoke ${functionName} model=${model} stream=${stream} bytes=${payloadBytes}`);
+      return null;
+  };
 
-      const invokeOnce = async (): Promise<{ response?: Response; functionResult?: unknown; requestId?: string; retryable429?: { retryAfterMs: number | null; response: Response } }> => {
+      const invokeOnce = async (): Promise<Attempt> => {
         let upstream: Response;
         try {
           upstream = await fetch(invokeUrl(cfg, functionName), {
@@ -1368,27 +1446,52 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
         return { functionResult: parsed, requestId: reqId };
       };
 
-      for (let attempt = 0; ; attempt += 1) {
-        const cooling = queue.cooldown(model);
-        if (cooling) return { response: cooling };
-        const res = await invokeOnce();
-        if (!res.retryable429) return res;
-        const { response, retryAfterMs } = res.retryable429;
-        const delayMs = recordDelay(queue, model, response, retryAfterMs, attempt, cfg.rateLimitBaseDelayMs);
-        if (attempt >= cfg.rateLimitMaxRetries || delayMs > MAX_INLINE_BACKOFF_MS || delayMs >= deadline - Date.now()) {
-          return { response };
+  try {
+    let outcome: Attempt;
+    for (let attempt = 0; ; attempt += 1) {
+      // Each attempt holds a slot only while calling CloudBase; 429 backoff
+      // happens outside it so other requests for this account keep moving.
+      const res = await queue.run(cfg.maxConcurrency, attempt === 0 ? init?.signal : signal, async (): Promise<Attempt> => {
+        if (attempt === 0) {
+          const early = await prepare();
+          if (early) return early;
+        } else {
+          const cooling = queue.cooldown(model);
+          if (cooling) return { response: cooling };
         }
-        log("warn", `rate limited (429) for model=${model}, retrying attempt ${attempt + 1}/${cfg.rateLimitMaxRetries} in ${delayMs} ms`);
-        const resumeAt = Date.now() + delayMs;
-        do {
-          await sleepAbortable(resumeAt - Date.now(), signal);
-        } while (Date.now() < resumeAt);
+        const res = await invokeOnce();
+        // Record the cooldown before releasing the slot, so the next queued
+        // request sees it instead of hitting the rate-limited model again.
+        if (res.retryable429) {
+          res.delayMs = recordDelay(queue, model, res.retryable429.response, res.retryable429.retryAfterMs, attempt, cfg.rateLimitBaseDelayMs);
+        }
+        return res;
+      }, cfg.queueTimeoutMs);
+      if (!res.retryable429) { outcome = res; break; }
+      const { response } = res.retryable429;
+      const delayMs = res.delayMs ?? 0;
+      if (attempt >= cfg.rateLimitMaxRetries || delayMs > MAX_INLINE_BACKOFF_MS || delayMs >= deadline - Date.now()) {
+        outcome = { response };
+        break;
       }
-    });
+      log("warn", `rate limited (429) for model=${model}, retrying attempt ${attempt + 1}/${cfg.rateLimitMaxRetries} in ${delayMs} ms`);
+      const resumeAt = Date.now() + delayMs;
+      do {
+        await sleepAbortable(resumeAt - Date.now(), signal);
+      } while (Date.now() < resumeAt);
+    }
     if (outcome.response) return outcome.response;
     functionResult = outcome.functionResult;
   } catch (error) {
     if (init?.signal?.aborted) throw error;
+    if (error instanceof QueueTimeoutError) {
+      log("warn", `queue wait exceeded ${error.waitedMs} ms (model=${model})`);
+      return errorResponse(
+        429,
+        `CloudBase Bridge is busy with earlier requests for this environment (waited ${Math.round(error.waitedMs / 1000)} s); this request was not sent. Retry shortly, or raise maxConcurrency if your CloudBase quota allows it.`,
+        { code: "LOCAL_QUEUE_BUSY", headers: { "retry-after": "10" } },
+      );
+    }
     if (timeoutSignal?.aborted) {
       log("warn", `invoke timeout after ${cfg.timeoutMs} ms (model=${model})`);
       return errorResponse(
