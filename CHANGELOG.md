@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.17] - 2026-12-19
+
+- Codex image replies now display. Codex blocks remote images, so for a Codex conversation the plugin downloads the generated image (checked to be PNG/JPEG/WebP/GIF, 40 MiB cap, 60 s timeout) into `~/Downloads/CloudBase` and replies with a Markdown image of the absolute local path, a local file link and the original link. A failed download still returns the original link and never triggers another generation.
+- In Codex conversations, injected context (`<environment_context>`, skills, AGENTS.md, developer messages) is never sent as the image prompt; an ambiguous turn is rejected before any billable call.
+- New option **Save images for all clients** (`image_save_local`, off by default) and `imageDownloadDir`. Other clients keep their reply format and gain one line with the saved path.
+
 ## [0.2.16] - 2026-12-17
 
 - Export only the plugin function from the package's public entrypoint, matching the OpenCode 1.x loader contract. The internal test surface remains available only by directly importing `dist/index.js` in the repository; it is not the package entry.

@@ -30,7 +30,7 @@
  * - `dist/` must be committed so the GitHub-topic discovery path can load
  *   the plugin straight from the repository.
  */
-export declare const PLUGIN_VERSION: "0.2.16";
+export declare const PLUGIN_VERSION: "0.2.17";
 /**
  * Model catalog (text chat models).
  *
@@ -102,6 +102,9 @@ interface PluginOptions {
     functionName?: string;
     image_generation?: boolean;
     image_inline_preview?: boolean;
+    image_save_local?: boolean;
+    /** Directory for saved images; `~` expands to the home directory. */
+    imageDownloadDir?: string;
     region?: "cn" | "intl";
     timeoutMs?: number;
     maxConcurrency?: number;
@@ -174,6 +177,9 @@ declare function mapGatewayError(status: number, body: {
  */
 declare function mapFunctionError(err: Json, requestId?: string): Response;
 declare function buildInvokeEvent(body: ChatCompletionsBody, model: string): Json;
+/** Codex (desktop app, CLI, IDE) sends its base instructions as a system/developer message. */
+declare function isCodexConversation(messages: unknown[]): boolean;
+declare function sniffImageExtension(bytes: Uint8Array): string | null;
 interface NormalizedCompletion {
     id: string;
     created: number;
@@ -260,7 +266,7 @@ export declare const CloudbaseBridge: (input?: PluginInput, options?: PluginOpti
     };
 }>;
 export declare const _internal: {
-    PLUGIN_VERSION: "0.2.16";
+    PLUGIN_VERSION: "0.2.17";
     PROVIDER_ID: string;
     DEFAULT_FUNCTION_NAME: string;
     DEFAULT_TIMEOUT_MS: number;
@@ -281,5 +287,7 @@ export declare const _internal: {
     mapGatewayError: typeof mapGatewayError;
     mapFunctionError: typeof mapFunctionError;
     combineSignals: typeof combineSignals;
+    isCodexConversation: typeof isCodexConversation;
+    sniffImageExtension: typeof sniffImageExtension;
 };
 export {};

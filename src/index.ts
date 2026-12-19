@@ -36,7 +36,7 @@
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
 
-export const PLUGIN_VERSION = "0.2.16" as const;
+export const PLUGIN_VERSION = "0.2.17" as const;
 
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
@@ -48,6 +48,11 @@ const IMAGE_MODEL = "hy-image-v3.5-preview";
 const IMAGE_FUNCTION = "generateImage";
 const IMAGE_OPTION = "image_generation";
 const INLINE_OPTION = "image_inline_preview";
+const SAVE_OPTION = "image_save_local";
+/** Where generated images are saved (Codex always; other clients only with SAVE_OPTION). */
+const DEFAULT_IMAGE_DIR = "~/Downloads/CloudBase";
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 60_000;
+const IMAGE_DOWNLOAD_MAX_BYTES = 40 * 1024 * 1024;
 const IMAGE_ENTRY = {
   name: "Hunyuan Image 3.5 Preview (prompt → URL)",
   tool_call: false,
@@ -215,6 +220,9 @@ interface PluginOptions {
   functionName?: string;
   image_generation?: boolean;
   image_inline_preview?: boolean;
+  image_save_local?: boolean;
+  /** Directory for saved images; `~` expands to the home directory. */
+  imageDownloadDir?: string;
   region?: "cn" | "intl";
   timeoutMs?: number;
   maxConcurrency?: number;
@@ -604,35 +612,150 @@ function isDshConversation(messages: unknown[]): boolean {
   });
 }
 
-function imageEvent(messages: unknown[], dsh: boolean): Json | null {
+/** Codex (desktop app, CLI, IDE) sends its base instructions as a system/developer message. */
+function isCodexConversation(messages: unknown[]): boolean {
+  return messages.some(m => isPlainObject(m) && (m.role === "system" || m.role === "developer") &&
+    /^\s*You are Codex\b/.test(textContent(m.content)));
+}
+
+/** Context Codex injects as user-role messages (environment, skills, AGENTS.md…); never an image prompt. */
+function isCodexContext(prompt: string): boolean {
+  return /^<(environment_context|user_instructions|skill|turn_aborted|user_shell_command|subagent_notification|send_user_message_question_reply)\b/.test(prompt) ||
+    prompt.startsWith("# AGENTS.md instructions");
+}
+
+type ImageClient = "dsh" | "codex" | "plain";
+
+function imageEvent(messages: unknown[], client: ImageClient): Json | null {
   let candidate = "";
   for (let i = messages.length - 1; i >= 0; --i) {
     const m = messages[i];
+    // Codex interleaves developer context (time, plugins) with the current turn.
+    if (client === "codex" && isPlainObject(m) && (m.role === "system" || m.role === "developer")) continue;
     if (!isPlainObject(m) || m.role !== "user") break;
     const prompt = textContent(m.content);
-    if (dsh && (isReminder(prompt) || isDshClock(prompt))) continue;
+    if (client === "dsh" && (isReminder(prompt) || isDshClock(prompt))) continue;
+    if (client === "codex" && isCodexContext(prompt)) continue;
     // Unknown additional user-role context: don't guess which text should incur a charge.
     if (!prompt || candidate) return null;
     candidate = prompt;
-    if (!dsh) break;
+    if (client === "plain") break;
   }
   return candidate ? { prompt: candidate } : null;
 }
 
-function imageCompletion(result: unknown, inline: boolean): NormalizedCompletion | null {
+function validImageUrl(result: unknown): string | null {
   if (!isPlainObject(result) || typeof result.url !== "string" || !/^https:\/\/[^\s]+$/i.test(result.url)) return null;
   try {
     const url = new URL(result.url);
     if (url.username || url.password) return null;
   } catch { return null; }
-  let content = result.url;
+  return result.url;
+}
+
+/** Markdown link destination; angle brackets only when the target needs them. */
+function rawDestination(target: string): string {
+  return /[\s()]/.test(target) ? `<${target}>` : target;
+}
+
+interface SavedImage { path: string; error?: undefined }
+interface SaveFailure { path?: undefined; error: string }
+
+function imageCompletion(result: unknown, inline: boolean, saved?: SavedImage | SaveFailure, client: ImageClient = "plain"): NormalizedCompletion | null {
+  const url = validImageUrl(result);
+  if (!url) return null;
+  let content = url;
+  if (client === "codex") {
+    // Codex's Markdown renderer blocks remote images but renders absolute local paths
+    // (click to preview). Its parser does not decode entities, so links stay raw.
+    if (/[<>\\\u0000-\u001f\u007f]/u.test(url)) return null;
+    const original = `[打开原图](<${url}>)`;
+    if (saved?.path) {
+      const local = rawDestination(saved.path);
+      const name = saved.path.split(/[\\/]/).pop() ?? saved.path;
+      content = `![生成的图片](${local})\n\n已保存到本机：[${name}](${local}) · ${original}`;
+    } else {
+      content = `图片已生成，但自动下载失败（${saved?.error ?? "未知原因"}），链接过期前请手动保存：\n\n${original}\n\n${url}`;
+    }
+    return normalizeCompletion({ choices: [{ message: { content }, finish_reason: "stop" }] });
+  }
   if (inline) {
     // Keep the signed URL intact after Markdown decodes the angle-bracket destination.
     if (/[<>\\\u0000-\u001f\u007f]/u.test(content)) return null;
     const destination = `<${content.replaceAll("&", "&amp;")}>`;
     content = `![生成的图片](${destination})\n\n[打开原图](${destination})`;
   }
+  if (saved?.path) content += `\n\n已保存到本机：${saved.path}`;
+  else if (saved?.error) content += `\n\n（自动下载失败：${saved.error}）`;
   return normalizeCompletion({ choices: [{ message: { content }, finish_reason: "stop" }] });
+}
+
+const IMAGE_EXTENSIONS: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/webp": "webp", "image/gif": "gif" };
+
+function sniffImageExtension(bytes: Uint8Array): string | null {
+  const at = (i: number) => bytes[i] ?? -1;
+  if (at(0) === 0x89 && at(1) === 0x50 && at(2) === 0x4e && at(3) === 0x47) return "png";
+  if (at(0) === 0xff && at(1) === 0xd8 && at(2) === 0xff) return "jpg";
+  if (at(0) === 0x47 && at(1) === 0x49 && at(2) === 0x46 && at(3) === 0x38) return "gif";
+  if (at(0) === 0x52 && at(1) === 0x49 && at(2) === 0x46 && at(3) === 0x46 &&
+    at(8) === 0x57 && at(9) === 0x45 && at(10) === 0x42 && at(11) === 0x50) return "webp";
+  return null;
+}
+
+function imageFileStamp(date = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}`;
+}
+
+/**
+ * Download a generated image into `dir` before its signed URL expires.
+ * Node built-ins are loaded lazily so the bundle stays import-free.
+ */
+async function saveImageLocally(url: string, dir: string, signal?: AbortSignal): Promise<SavedImage | SaveFailure> {
+  try {
+    const [fs, os, path] = await Promise.all([import("node:fs/promises"), import("node:os"), import("node:path")]);
+    const target = path.resolve(dir === "~" ? os.homedir() : dir.startsWith("~/") ? path.join(os.homedir(), dir.slice(2)) : dir);
+    const response = await fetch(url, { signal: combineSignals(signal, AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS)) });
+    if (!response.ok) return { error: `下载返回 HTTP ${response.status}` };
+    const declared = Number(response.headers.get("content-length"));
+    if (declared > IMAGE_DOWNLOAD_MAX_BYTES) return { error: "图片超过 40 MiB" };
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const reader = response.body?.getReader();
+    if (!reader) return { error: "下载结果为空" };
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > IMAGE_DOWNLOAD_MAX_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return { error: "图片超过 40 MiB" };
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    const ext = sniffImageExtension(bytes) ?? IMAGE_EXTENSIONS[type];
+    if (!ext) return { error: "下载内容不是图片" };
+    await fs.mkdir(target, { recursive: true });
+    const base = `cloudbase-${imageFileStamp()}`;
+    for (let n = 0; n < 100; ++n) {
+      const file = path.join(target, `${base}${n ? `-${n}` : ""}.${ext}`);
+      try {
+        await fs.writeFile(file, bytes, { flag: "wx", mode: 0o644 });
+        return { path: file };
+      } catch (error) {
+        if ((error as { code?: string }).code !== "EEXIST") throw error;
+      }
+    }
+    return { error: "无法生成不重名的文件名" };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    const name = (error as { name?: string }).name;
+    return { error: name === "TimeoutError" ? "下载超时" : truncate(String((error as Error)?.message ?? error), 120) };
+  }
 }
 
 interface NormalizedCompletion {
@@ -1038,6 +1161,8 @@ interface BridgeContext {
   log: Logger;
   imageEnabled: () => boolean;
   inlineImageEnabled: () => boolean;
+  saveImageEnabled: () => boolean;
+  imageDir: string;
 }
 
 async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?: string; headers?: unknown; body?: unknown; signal?: AbortSignal }): Promise<Response> {
@@ -1083,8 +1208,10 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
     const title = normalizeCompletion({ choices: [{ message: { content: "图片生成" } }] })!;
     return stream ? sseResponse(title, rawModel) : jsonCompletionResponse(title, rawModel);
   }
-  const dshImage = isImage && isDshConversation(body.messages);
-  const event = isImage ? imageEvent(body.messages, dshImage) : buildInvokeEvent(body, model);
+  const imageClient: ImageClient = !isImage ? "plain"
+    : isDshConversation(body.messages) ? "dsh" : isCodexConversation(body.messages) ? "codex" : "plain";
+  const dshImage = imageClient === "dsh";
+  const event = isImage ? imageEvent(body.messages, imageClient) : buildInvokeEvent(body, model);
   if (!event) return errorResponse(400, "Image generation expects one unambiguous, non-empty text-only user prompt in the current turn.", { code: "INVALID_IMAGE_PROMPT" });
 
   // Measure payload size before entering the queue so oversized requests fail
@@ -1273,7 +1400,18 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
     throw error;
   }
 
-  const completion = isImage ? imageCompletion(functionResult, dshImage || this.inlineImageEnabled()) : normalizeCompletion(functionResult);
+  let saved: SavedImage | SaveFailure | undefined;
+  if (isImage && (imageClient === "codex" || this.saveImageEnabled())) {
+    const url = validImageUrl(functionResult);
+    if (url) {
+      saved = await saveImageLocally(url, this.imageDir, init?.signal);
+      if (saved.path) log("info", `image saved to ${saved.path}`);
+      else log("warn", `image download failed: ${saved.error}`);
+    }
+  }
+  const completion = isImage
+    ? imageCompletion(functionResult, dshImage || this.inlineImageEnabled(), saved, imageClient)
+    : normalizeCompletion(functionResult);
   if (!completion) {
     log("error", `${functionName} returned an unexpected response`);
     return errorResponse(
@@ -1383,7 +1521,7 @@ export const CloudbaseBridge = async (
 ) => {
   const log = makeLogger(input);
   const magpieOptions = isPlainObject(input?.magpie?.options) ? input.magpie.options : undefined;
-  const optionEnabled = (key: typeof IMAGE_OPTION | typeof INLINE_OPTION) => input.magpie?.option?.(PROVIDER_ID, key)
+  const optionEnabled = (key: typeof IMAGE_OPTION | typeof INLINE_OPTION | typeof SAVE_OPTION) => input.magpie?.option?.(PROVIDER_ID, key)
     ?? (options[key] ?? magpieOptions?.[key]) === true;
   const imageEnabled = () => optionEnabled(IMAGE_OPTION);
 
@@ -1417,6 +1555,11 @@ export const CloudbaseBridge = async (
         key: INLINE_OPTION,
         label: "始终显示图片预览 / Always show image previews",
         description: "Use Markdown for all image replies, even if the gateway removes DSH identifiers. Does not enable image generation.",
+        default: false,
+      }, {
+        key: SAVE_OPTION,
+        label: "所有客户端都自动下载图片 / Save images for all clients",
+        description: "Codex always saves generated images to ~/Downloads/CloudBase (or options.imageDownloadDir) and shows the local copy. Turn this on to also save for other clients; their replies gain the saved path.",
         default: false,
       }],
       methods: [
@@ -1466,7 +1609,12 @@ export const CloudbaseBridge = async (
         if (cfg.gatewayBaseUrl) {
           log("debug", "gatewayBaseUrl override active (testing only)");
         }
-        const context: BridgeContext = { cfg, log, imageEnabled, inlineImageEnabled: () => optionEnabled(INLINE_OPTION) };
+        const context: BridgeContext = {
+          cfg, log, imageEnabled,
+          inlineImageEnabled: () => optionEnabled(INLINE_OPTION),
+          saveImageEnabled: () => optionEnabled(SAVE_OPTION),
+          imageDir: readMetadataString({ ...(magpieOptions ?? {}), ...options } as Json, "imageDownloadDir") ?? DEFAULT_IMAGE_DIR,
+        };
         return {
           baseURL: gatewayBase(cfg),
           fetch: bridgeFetch.bind(context),
@@ -1555,4 +1703,6 @@ export const _internal = {
   mapGatewayError,
   mapFunctionError,
   combineSignals,
+  isCodexConversation,
+  sniffImageExtension,
 };

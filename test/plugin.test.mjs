@@ -1289,3 +1289,122 @@ test("transient 429 rate limits retry with backoff while permanent quota exhaust
     gw2.restore();
   }
 });
+
+/* ---------------- Codex: save generated images locally ---------------- */
+
+const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+
+/** Gateway double that also serves the generated image URL. */
+function imageAndDownloadGateway(imageUrl, download) {
+  const calls = [];
+  const gw = mockGateway(async (url, init) => {
+    if (String(url) === imageUrl) { calls.push({ download: true }); return download(); }
+    const body = JSON.parse(init.body);
+    if (body.action === "ping") return Response.json({ ok: true, models: ["hy4"] });
+    calls.push({ url: String(url), body });
+    return Response.json({ url: imageUrl });
+  });
+  return { calls, restore: gw.restore };
+}
+
+async function tempDir() {
+  const { mkdtemp } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  return mkdtemp(join(tmpdir(), "cbb-img-"));
+}
+
+const codexMessages = prompt => [
+  { role: "developer", content: "You are Codex, an agent based on GPT-6. You and the user share a workspace." },
+  { role: "developer", content: "<app-context>\n# Codex desktop context\n</app-context>" },
+  { role: "user", content: "<environment_context>\n  <cwd>/Users/test/project</cwd>\n</environment_context>" },
+  { role: "developer", content: "<codex_apps_client_time_context><timezone>Asia/Singapore</timezone></codex_apps_client_time_context>" },
+  { role: "user", content: [{ type: "text", text: prompt }] },
+];
+
+test("Codex image replies are saved locally and shown by absolute path, in JSON and SSE", async () => {
+  const { readFile, readdir } = await import("node:fs/promises");
+  const dir = await tempDir();
+  const fetchChat = await loaderFetch(await CloudbaseBridge({}, { image_generation: true, imageDownloadDir: dir }));
+  const imageUrl = "https://example.org/out.png?q-sign-time=1;2&q-signature=ab%2B";
+  const gw = imageAndDownloadGateway(imageUrl, () => new Response(PNG_BYTES, { headers: { "content-type": "application/octet-stream" } }));
+  const request = stream => fetchChat(chatBody({ model: IMAGE_MODEL, messages: codexMessages("画猫"), stream }));
+  try {
+    const content = (await (await request(false)).json()).choices[0].message.content;
+    const files = await readdir(dir);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /^cloudbase-\d{8}-\d{6}\.png$/);
+    const file = `${dir}/${files[0]}`;
+    assert.deepEqual(new Uint8Array(await readFile(file)), PNG_BYTES);
+    assert.equal(content, `![生成的图片](${file})\n\n已保存到本机：[${files[0]}](${file}) · [打开原图](<${imageUrl}>)`);
+    const frames = (await (await request(true)).text()).split("\n").filter(l => l.startsWith("data: ") && l !== "data: [DONE]");
+    assert.match(frames.map(l => JSON.parse(l.slice(6)).choices[0].delta.content ?? "").join(""), /^!\[生成的图片\]\(.+\.png\)/);
+    assert.equal((await readdir(dir)).length, 2, "a second image in the same second must not overwrite the first");
+    assert.deepEqual(gw.calls.filter(c => c.body).map(c => [c.url.split("/").pop(), c.body]), [
+      ["generateImage", { prompt: "画猫" }], ["generateImage", { prompt: "画猫" }]]);
+  } finally { gw.restore(); }
+});
+
+test("Codex download failures still return the original link without a second generation", async () => {
+  const dir = await tempDir();
+  const fetchChat = await loaderFetch(await CloudbaseBridge({}, { image_generation: true, imageDownloadDir: dir }));
+  const imageUrl = "https://example.org/out.png";
+  let download = () => new Response("gone", { status: 403 });
+  const gw = imageAndDownloadGateway(imageUrl, () => download());
+  const call = async () => (await (await fetchChat(chatBody({ model: IMAGE_MODEL, messages: codexMessages("画猫") }))).json()).choices[0].message.content;
+  try {
+    assert.match(await call(), /自动下载失败（下载返回 HTTP 403）[\s\S]*\[打开原图\]\(<https:\/\/example\.org\/out\.png>\)/);
+    download = () => new Response("<html>", { headers: { "content-type": "text/html" } });
+    assert.match(await call(), /下载内容不是图片/);
+    assert.equal(gw.calls.filter(c => c.body).length, 2);
+  } finally { gw.restore(); }
+});
+
+test("Codex context messages never become the image prompt; ambiguous turns are rejected", async () => {
+  const dir = await tempDir();
+  const doFetch = await loaderFetch(await CloudbaseBridge({}, { image_generation: true, imageDownloadDir: dir }));
+  const gw = imageAndDownloadGateway("https://example.org/o.png", () => new Response(PNG_BYTES));
+  const request = messages => doFetch(chatBody({ model: IMAGE_MODEL, messages }));
+  try {
+    const withSkill = [...codexMessages("画狗"), { role: "user", content: "<skill>\n<name>x</name>\n</skill>" }];
+    assert.equal((await request(withSkill)).status, 200);
+    const ambiguous = [...codexMessages("画狗"), { role: "user", content: "再画一只猫" }];
+    assert.equal((await request(ambiguous)).status, 400);
+    const nextTurn = [...codexMessages("画狗"), { role: "assistant", content: "old" }, { role: "user", content: "画鸟" }];
+    assert.equal((await request(nextTurn)).status, 200);
+    assert.deepEqual(gw.calls.filter(c => c.body).map(c => c.body.prompt), ["画狗", "画鸟"]);
+  } finally { gw.restore(); }
+});
+
+test("save option downloads for other clients too and keeps their reply format", async () => {
+  const { readdir } = await import("node:fs/promises");
+  const dir = await tempDir();
+  let save = false;
+  const hooks = await CloudbaseBridge({ magpie: { option: (_, k) => k === "image_generation" ? true : k === "image_save_local" ? save : false } },
+    { imageDownloadDir: dir });
+  assert.equal(hooks.auth.options.find(o => o.key === "image_save_local").default, false);
+  const doFetch = await loaderFetch(hooks);
+  const gw = imageAndDownloadGateway("https://example.org/o.png", () => new Response(PNG_BYTES));
+  const call = async () => (await (await doFetch(chatBody({ model: IMAGE_MODEL }))).json()).choices[0].message.content;
+  try {
+    assert.equal(await call(), "https://example.org/o.png");
+    assert.equal(gw.calls.some(c => c.download), false, "no download unless Codex or the option asks for it");
+    save = true;
+    const [file] = await readdir(dir).then(() => call()).then(async content => {
+      const files = await readdir(dir);
+      assert.equal(content, `https://example.org/o.png\n\n已保存到本机：${dir}/${files[0]}`);
+      return files;
+    });
+    assert.ok(file);
+  } finally { gw.restore(); }
+});
+
+test("isCodexConversation and sniffImageExtension", () => {
+  assert.equal(_internal.isCodexConversation([{ role: "system", content: "You are Codex, an agent" }]), true);
+  assert.equal(_internal.isCodexConversation([{ role: "user", content: "You are Codex" }]), false);
+  assert.equal(_internal.isCodexConversation([{ role: "system", content: "You are an AI agent powered by DeepSeek Harness." }]), false);
+  assert.equal(_internal.sniffImageExtension(PNG_BYTES), "png");
+  assert.equal(_internal.sniffImageExtension(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), "jpg");
+  assert.equal(_internal.sniffImageExtension(new TextEncoder().encode("RIFF\0\0\0\0WEBPVP8 ")), "webp");
+  assert.equal(_internal.sniffImageExtension(new TextEncoder().encode("<html>")), null);
+});
