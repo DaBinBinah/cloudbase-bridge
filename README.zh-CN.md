@@ -166,6 +166,13 @@ npm run check     # 类型检查 + 构建 + 34 个单元测试 + 模拟宿主加
 
 发布与收录的步骤见 [`docs/publish-checklist.md`](docs/publish-checklist.md)。
 
+## 作者
+
+作者 **DaBin**，欢迎在 GitHub 或 X（推特）上找我反馈问题、交流想法，我会持续更新。也可以直接[提 issue](https://github.com/DaBinBinah/cloudbase-bridge/issues)。
+
+- GitHub：[@DaBinBinah](https://github.com/DaBinBinah)
+- X（推特）：[@yedabinbinah](https://x.com/yedabinbinah)
+
 ## 许可证
 
 [MIT](LICENSE)

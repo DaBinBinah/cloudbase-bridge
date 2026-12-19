@@ -166,6 +166,15 @@ npm run check     # typecheck + build + 34 unit tests + host-like load check —
 
 Publishing and listing steps are in [`docs/publish-checklist.md`](docs/publish-checklist.md).
 
+## Author
+
+Made with ❤️ by **DaBin**. Questions, bug reports and ideas are all welcome — say hi anytime, or [open an issue](https://github.com/DaBinBinah/cloudbase-bridge/issues).
+
+- GitHub: [@DaBinBinah](https://github.com/DaBinBinah)
+- X (Twitter): [@yedabinbinah](https://x.com/yedabinbinah)
+
+作者 **DaBin**，欢迎在 GitHub 或 X（推特）上找我反馈问题、交流想法，我会持续更新。也可以直接[提 issue](https://github.com/DaBinBinah/cloudbase-bridge/issues)。
+
 ## License
 
 [MIT](LICENSE)
