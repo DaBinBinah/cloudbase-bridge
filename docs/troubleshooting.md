@@ -152,8 +152,12 @@ deployed function is not the one from this repository, or an older version.
 injects it automatically; outside (e.g. a mis-configured web function or
 local `tcb fn run` quirk) it's absent.
 
-**Fix.** Deploy as a normal **Event Function** in CloudBase, or add
-`TCB_ENV` to the function's environment variables manually.
+**Fix.** Deploy as a normal **Event Function** in CloudBase. Do not manually
+add or edit `TCB_ENV` in the CloudBase console: it is a reserved variable and
+doing so can fail function creation with `Reserved environment variables
+cannot be modified`. If the console already shows `TCB_ENV` on a working
+function, leave it untouched — that is the runtime-injected value. Only set
+`TCB_ENV` yourself when simulating the function locally outside CloudBase.
 
 ## 9. Request too large (HTTP 413 `PAYLOAD_TOO_LARGE`, or `INVALID_REQUEST` "Conversation too large" / "Too many messages")
 

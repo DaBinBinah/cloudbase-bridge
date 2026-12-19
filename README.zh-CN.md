@@ -102,6 +102,8 @@ tcb fn invoke aiProxy --params '{"action":"ping"}'   # 应返回 {"ok":true,...}
 
 ## 安装和登录
 
+**为什么显示「非官方 / 未审核」：** 从 2026-12-19 起，Magpie 官方列表只收录 `magpie-community` 自己维护的插件。放在作者自己仓库里的插件，只要仓库带有 `magpie-plugin` topic，就会显示在「插件 → 发现 → 非官方插件 · GitHub」。本项目已经按要求配置；这个标识不影响安装、登录、使用或更新。
+
 ```bash
 magpie plugin add DaBinBinah/cloudbase-bridge   # 也可：npm 包 opencode-cloudbase-bridge，或 ./cloudbase-bridge 本地加载
 magpie plugin login cloudbase

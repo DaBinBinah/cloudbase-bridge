@@ -1,103 +1,105 @@
 # Publish & listing checklist
 
-Two **independent** paths exist for making the plugin discoverable in Magpie.
-They are not mutually exclusive, and neither has been executed for this
-repository yet — everything below is preparation only. Nothing in this repo
-should be described as "reviewed" or "curated" until it actually is.
+Current as of 2026-12-19.
 
----
+Magpie's listing rules changed on 2026-12-19: the curated community registry
+now lists only packages maintained inside the `packages/` directory of
+`magpie-community/plugins`. A plugin kept in its author's repository is no longer
+accepted there. Do **not** open another registry PR for this repository.
 
-## Path 1 — Unofficial discovery via the GitHub `magpie-plugin` topic
+This project is distributed as an unofficial community plugin through:
 
-Repos with the `magpie-plugin` topic appear under **插件 → 发现 → 非官方
-插件 · GitHub** (sorted by stars, marked as unreviewed). Requirements per the
-[plugin docs](https://usemagpie.ai/docs/zh/plugins) and how this repo meets
-them:
+1. the GitHub topic `magpie-plugin`, and
+2. the npm package `opencode-cloudbase-bridge`.
 
-- [ ] **`package.json` at the repository root** — present.
-- [ ] **Loadable straight from the repo** — `dist/index.js` is **committed**
-      (do not gitignore it; "dist 只在发布时才构建的仓库不会显示").
-- [ ] **`repository` points at this repo** — once pushed, npm-installed
-      users get releases; otherwise Magpie installs the repo code as-is.
-- [ ] **`magpie` metadata** — `name` ("CloudBase Bridge"), `summary.en` /
-      `summary.zh`, `icon` (inline SVG data URI), `maxConcurrency: 1` — all
-      present. Note: card name/summary coming from the package itself are
-      labeled “包自己的话” (nobody reviewed them).
-- [ ] **LICENSE file** — MIT at the root (GitHub derives the license from it).
-- [ ] **Add the GitHub topic** `magpie-plugin` (repo → About ⚙ → Topics).
-      GitHub discovery polls at most every 10 minutes; new topics appear
-      within minutes.
+The unofficial label is expected. It does not affect installation, sign-in,
+updates, or runtime behavior.
 
-Steps:
+## Current status
 
-1. Create the GitHub repository `cloudbase-bridge` and push everything
-   (including `dist/`).
-2. The `repository`/`homepage`/`bugs` fields in `package.json` already point
-   at `DaBinBinah/cloudbase-bridge`.
-3. Add the topic `magpie-plugin`.
-4. Optionally tag a release (`v0.1.0`); the docs note that a branch/tag
-   mismatch vs. what Bun installed drives the "update" indicator.
+- [x] `package.json` exists at the repository root.
+- [x] `dist/plugin.js` is committed, so the repository can be installed
+      directly as a git plugin.
+- [x] `repository` points to `DaBinBinah/cloudbase-bridge`.
+- [x] GitHub topics include `magpie-plugin` (plus `magpie`, `opencode`,
+      `cloudbase`, `tencent-cloudbase`, `deepseek`, `hunyuan`, and
+      `openai-compatible`).
+- [x] `LICENSE` is present and GitHub detects it as MIT.
+- [x] `magpie` metadata is present: `name`, English and Chinese summaries,
+      `icon`, and `maxConcurrency`.
+- [x] npm keywords include `opencode`, `opencode-plugin`, `magpie`,
+      `magpie-plugin`, `cloudbase`, and `provider`.
+- [x] npm has the current package release (`opencode-cloudbase-bridge`).
+- [x] README states that the project is unofficial and not reviewed or
+      curated by Magpie.
 
-## Path 2 — npm package
+## How users find it now
+
+### GitHub topic discovery
+
+A non-forked, non-archived repository tagged `magpie-plugin` appears under
+**Plugins → Discover → Unofficial, on GitHub**, sorted by stars and marked as
+reviewed by nobody. Magpie polls GitHub at most every ten minutes, so a newly
+tagged repository should appear within minutes.
+
+Because this package is published to npm and `package.json` names this
+repository, Magpie installs the npm package. If npm metadata were absent or
+incorrect, Magpie would install the repository contents directly, which is why
+`dist/plugin.js` must remain committed.
+
+Useful verification:
 
 ```bash
-npm login
-npm publish          # files allowlist ships dist/, cloudfunctions/, README, LICENSE
-# users can then: magpie plugin add opencode-cloudbase-bridge
+gh api 'search/repositories?q=repo:DaBinBinah/cloudbase-bridge+topic:magpie-plugin' \
+  --jq '.total_count'
+# expected: 1
 ```
 
-- [ ] Keywords already include `opencode`, `opencode-plugin`, `magpie`,
-      `magpie-plugin`, `cloudbase`, `provider` — Magpie's plugin search
-      queries npm for `<keyword> opencode` and matches names/keywords with
-      `opencode` + (`auth`|`plugin`|`provider`).
-- [ ] The npm **README is what Magpie's plugin detail page displays** — keep
-      install/login/credential-storage/models sections accurate (they are).
-- [ ] For updates: bump `version`, `npm publish`; Magpie shows an update dot.
+### npm search
 
-## Path 3 — Curated magpie-community registry (separate PR)
+Magpie's plugin search also checks npm. The package name, keywords, and
+description include `magpie`/`opencode` and provider/plugin terms, so it can
+be found there even independent of the GitHub topic.
 
-The recommended list under the plugin page comes from the
-`registry.json` in the [magpie-community/plugins](https://github.com/magpie-community/plugins)
-repository; Magpie pulls it every ~6 h (also settable via
-`MAGPIE_PLUGIN_MARKET=<url>` to preview your entry, or `off` for the built-in
-copy). A prepared entry lives at
-[`examples/registry-entry.json`](../examples/registry-entry.json):
+### Direct install links
 
-```json
-{
-  "package": "opencode-cloudbase-bridge",
-  "name": "CloudBase Bridge",
-  "providers": ["cloudbase"],
-  "summary": {
-    "en": "Tencent CloudBase (mini-program growth plan) via your own aiProxy cloud function.",
-    "zh": "通过你自部署的 aiProxy 云函数接入腾讯云开发（小程序成长计划）模型。"
-  }
-}
+Users can always install directly, regardless of discovery:
+
+```bash
+magpie plugin add opencode-cloudbase-bridge
+magpie plugin add github:DaBinBinah/cloudbase-bridge
 ```
 
-Steps (only when you want the curated listing):
+## Historical note
 
-1. Fork `magpie-community/plugins`, add the entry above to `registry.json`,
-   and open a **PR**. Do not describe the plugin as accepted until merged.
-2. Alternative: contribute the package itself to the community monorepo
-   under `packages/<name>` with the community naming convention for
-   provider packages, `@magpie-community/opencode-<name>-auth` (e.g.
-   `@magpie-community/opencode-cloudbase-bridge-auth`). Community packages
-   auto-update in every Magpie install. Keep runtime dependencies at zero
-   (this plugin already is dependency-free).
-3. Preview before/while filing: `MAGPIE_PLUGIN_MARKET=<raw-registry-url> magpie …`.
+A registry entry for this project was merged in
+[magpie-community/plugins#2658](https://github.com/magpie-community/plugins/pull/2658)
+on 2026-12-17. It was removed upstream on 2026-12-19 when the community
+registry changed to owner-maintained packages only. Installed copies were not
+affected; Magpie installs from npm or git, not from the registry entry.
 
-## Pre-flight before any of the above
+The old `examples/registry-entry.json` was removed because external registry
+entries are no longer accepted. Do not recreate it unless Magpie's upstream
+policy changes again.
 
-- [ ] `npm run check` passes locally (typecheck + build + 32 tests + load check).
-- [ ] Magpie sandbox round-trip on a real environment:
-      `m plugin add …` → `m plugin login cloudbase` →
-      `m provider test cloudbase` → `m provider test cloudbase hy3`.
-- [ ] No credentials anywhere in the repo: `git grep -iE "apikey|secret" -- '*.ts' '*.js' '*.md'`
-      should only hit docs/code that *talks about* keys, never real values.
-- [ ] README states (truthfully) that the plugin is not reviewed/curated.
+## Release checklist
 
-## Release hygiene
+Before publishing:
 
-- Update `CHANGELOG.md`, bump the version in `package.json` (SemVer),
-  rebuild so `dist/` matches the source, commit, then publish/tag.
+- [ ] `npm run check` passes locally.
+- [ ] `CHANGELOG.md` is updated.
+- [ ] `package.json` uses a new SemVer version.
+- [ ] `npm run build` has refreshed `dist/plugin.js`.
+- [ ] No real credentials are committed.
+
+Release steps:
+
+1. Commit source and built `dist/` changes.
+2. Push `main` and the release tag.
+3. Publish to npm with `npm publish`.
+4. Create or update the GitHub release assets, especially
+   `aiProxy-unified-with-deps.zip` when the cloud function changes.
+5. Verify:
+   - `npm view opencode-cloudbase-bridge version`
+   - the `magpie-plugin` GitHub topic search above
+   - a clean Magpie sandbox install, login, and provider test.
