@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.23] - 2026-12-20
+
+- Rate-limit model switching now covers Hunyuan 4: `hy4` ⇄ `hy4-flash`, and `hy4-preview` → `hy4` (its official successor). Switching stays within one model line: DeepSeek to DeepSeek, Hunyuan 4 to Hunyuan 4. `hy3` never switches (smaller context, no image input). The switch follows the models the deployed function serves, not the models ticked in Magpie; turn it off with **Switch model when rate-limited**.
+
 ## [0.2.22] - 2026-12-20
 
 - Rate-limited DeepSeek requests switch models. After two 429s on `deepseek-v4.1-flash-1017` or `deepseek-v4.1-flash`, the request moves to the other one; CloudBase gives each model its own resource pool and suggests switching models when one is full. The agent still sees the model it asked for, and the log names the switch. A sibling the function does not list or serve is skipped, and the original 429 is returned. New plugin toggle **Switch model when rate-limited** (`rate_limit_fallback`, on by default).

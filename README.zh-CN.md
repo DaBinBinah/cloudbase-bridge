@@ -149,7 +149,7 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 | `timeoutMs` | 单次调用云函数的最长等待 | 150000 |
 | `maxConcurrency` | 同一环境同时发往云函数的聊天请求数（生图另走一条队列）。新账号建议保持 1 | 1 |
 | `queueTimeoutMs` | 排队等空位的最长时间，超时立即返回 `429 LOCAL_QUEUE_BUSY`，不再一直转圈；`0` 表示不限 | 90000 |
-| `rate_limit_fallback` | DeepSeek 模型连续被限流 2 次后，换用同系列的另一个模型（`deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`）重试。腾讯说明各模型资源池相互独立。也可在插件面板里关掉「限流时换用同系列模型」 | 开启 |
+| `rate_limit_fallback` | 同一模型连续被限流 2 次后，换用同系列的另一个版本重试：`deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`，`hy4` ⇄ `hy4-flash`，`hy4-preview` → `hy4`（`hy3` 不切换，也不会跨系列）。看的是云函数支持的模型，不看 Magpie 面板里勾选了哪些。腾讯说明各模型资源池相互独立。也可在插件面板里关掉「限流时换用同系列模型」 | 开启 |
 | `historyImages` | 历史里保留几张 agent 工具读回的截图，更早的换成一行文字说明。你自己发的图始终保留；`0` 表示全部保留 | 2 |
 | `gatewayBaseUrl` | 测试用的网关地址覆盖 | 不设置 |
 

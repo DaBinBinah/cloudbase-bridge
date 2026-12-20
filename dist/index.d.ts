@@ -30,7 +30,7 @@
  * - `dist/` must be committed so the GitHub-topic discovery path can load
  *   the plugin straight from the repository.
  */
-export declare const PLUGIN_VERSION: "0.2.22";
+export declare const PLUGIN_VERSION: "0.2.23";
 /**
  * Model catalog (text chat models).
  *
@@ -102,7 +102,7 @@ interface PluginInput {
 }
 interface PluginOptions {
     envId?: string;
-    /** Retry a rate-limited DeepSeek request on its sibling model (default true). */
+    /** Retry a rate-limited request on another version of the same model (default true). */
     rate_limit_fallback?: boolean;
     functionName?: string;
     image_generation?: boolean;
@@ -291,7 +291,7 @@ export declare const CloudbaseBridge: (input?: PluginInput, options?: PluginOpti
     };
 }>;
 export declare const _internal: {
-    PLUGIN_VERSION: "0.2.22";
+    PLUGIN_VERSION: "0.2.23";
     PROVIDER_ID: string;
     DEFAULT_FUNCTION_NAME: string;
     DEFAULT_TIMEOUT_MS: number;

@@ -36,7 +36,7 @@
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
 
-export const PLUGIN_VERSION = "0.2.22" as const;
+export const PLUGIN_VERSION = "0.2.23" as const;
 
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
@@ -89,11 +89,17 @@ const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 1_000;
  * Same-family model a rate-limited chat request may move to. CloudBase
  * documents that each model has its own resource pool and suggests switching
  * models when one is saturated (docs.cloudbase.net/ai/ai-inspire-plan).
- * Only pairs that are the same model line, with the same reasoning levels.
+ * Only versions of the same model line (DeepSeek to DeepSeek, Hunyuan 4 to
+ * Hunyuan 4) with the same reasoning levels and image support. hy3 has no
+ * sibling: it has a smaller context window and takes no images.
  */
 const RATE_LIMIT_SIBLINGS: Readonly<Record<string, string>> = {
   "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
   "deepseek-v4.1-flash": "deepseek-v4.1-flash-1017",
+  "hy4": "hy4-flash",
+  "hy4-flash": "hy4",
+  // hy4-preview is officially succeeded by hy4.
+  "hy4-preview": "hy4",
 };
 /** 429s on the requested model before moving to its sibling. */
 const SIBLING_SWITCH_AFTER = 2;
@@ -260,7 +266,7 @@ interface PluginInput {
 
 interface PluginOptions {
   envId?: string;
-  /** Retry a rate-limited DeepSeek request on its sibling model (default true). */
+  /** Retry a rate-limited request on another version of the same model (default true). */
   rate_limit_fallback?: boolean;
   functionName?: string;
   image_generation?: boolean;
@@ -1855,7 +1861,7 @@ export const CloudbaseBridge = async (
       }, {
         key: FALLBACK_OPTION,
         label: "限流时换用同系列模型 / Switch model when rate-limited",
-        description: "When CloudBase keeps rate-limiting a DeepSeek model, retry the request on its sibling (deepseek-v4.1-flash-1017 ⇄ deepseek-v4.1-flash). Each model has its own CloudBase resource pool.",
+        description: "When CloudBase keeps rate-limiting a model, retry the request on another version of the same model: deepseek-v4.1-flash-1017 ⇄ deepseek-v4.1-flash, hy4 ⇄ hy4-flash, hy4-preview → hy4 (hy3 never switches). Each model has its own CloudBase resource pool.",
         default: true,
       }],
       methods: [

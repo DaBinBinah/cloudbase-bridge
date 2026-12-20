@@ -135,7 +135,7 @@ context.
 
 **Fix.**
 - For a confirmed quota error, check the billed plan and its balance. A bare 429 is not evidence that you need to buy tokens.
-- From plugin 0.2.22, a DeepSeek request rate-limited twice moves to its sibling model (`deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`): CloudBase gives each model its own resource pool and [suggests switching models](https://docs.cloudbase.net/ai/ai-inspire-plan) when one is full. The log says `retrying on sibling model`. Turn it off with the plugin option **Switch model when rate-limited** (`rate_limit_fallback: false`).
+- From plugin 0.2.22, a request rate-limited twice moves to another version of the same model (`deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`; from 0.2.23 also `hy4` ⇄ `hy4-flash` and `hy4-preview` → `hy4`): CloudBase gives each model its own resource pool and [suggests switching models](https://docs.cloudbase.net/ai/ai-inspire-plan) when one is full. The log says `retrying on sibling model`. Turn it off with the plugin option **Switch model when rate-limited** (`rate_limit_fallback: false`).
 - Bigger requests are rate-limited more often (in one long DSH session: about 37 % of attempts under 500 KB, 64 % above 800 KB). Compact the conversation or start a new session when it passes about 100k tokens.
 - For a concurrency error, set the CloudBase account's concurrency to **1** in Magpie so requests wait their turn. If multiple gateways or clients use the same environment, their in-flight calls still add up; one gateway's queue cannot serialize the others.
 

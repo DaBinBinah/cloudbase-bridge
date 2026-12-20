@@ -298,16 +298,30 @@ test("a DeepSeek request rate-limited twice moves to its sibling and keeps the r
   } finally { gw.restore(); }
 });
 
+test("Hunyuan 4 models switch within Hunyuan 4 only, never across families", async () => {
+  assert.deepEqual(Object.entries(_internal.RATE_LIMIT_SIBLINGS).filter(([a, b]) => a.startsWith("hy") !== b.startsWith("hy")), []);
+  for (const [requested, sibling] of [["hy4", "hy4-flash"], ["hy4-flash", "hy4"], ["hy4-preview", "hy4"]]) {
+    const send = await loaderFetch(await CloudbaseBridge({}, { rateLimitBaseDelayMs: 1 }), fakeAuth({ envId: `env-sibling-${requested}` }));
+    const { gw, models } = siblingGateway([requested]);
+    try {
+      const res = await send(chatBody({ model: `cloudbase/${requested}` }));
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).model, `cloudbase/${requested}`);
+      assert.deepEqual(models, [requested, requested, sibling]);
+    } finally { gw.restore(); }
+  }
+});
+
 test("sibling fallback can be turned off and never applies to models without a sibling", async () => {
   const off = await loaderFetch(await CloudbaseBridge({}, { rateLimitBaseDelayMs: 1, rateLimitMaxRetries: 2, rate_limit_fallback: false }), fakeAuth({ envId: "env-sibling-off" }));
-  const { gw, models } = siblingGateway([DS, "hy4"]);
+  const { gw, models } = siblingGateway([DS, "hy3"]);
   try {
     assert.equal((await off(chatBody({ model: DS }))).status, 429);
     assert.deepEqual(models, [DS, DS, DS]);
     const plain = await loaderFetch(await CloudbaseBridge({}, { rateLimitBaseDelayMs: 1, rateLimitMaxRetries: 2 }), fakeAuth({ envId: "env-sibling-none" }));
     models.length = 0;
-    assert.equal((await plain(chatBody({ model: "hy4" }))).status, 429);
-    assert.deepEqual(models, ["hy4", "hy4", "hy4"]);
+    assert.equal((await plain(chatBody({ model: "hy3" }))).status, 429, "hy3 has no sibling");
+    assert.deepEqual(models, ["hy3", "hy3", "hy3"]);
   } finally { gw.restore(); }
 });
 
