@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.21] - 2026-12-20
+
+- Shorter waits on CloudBase 429s. Tests on 2026-12-20 showed these 429s are brief capacity blips: they carry no `Retry-After` and do not follow request count, concurrency or tokens per minute, and most clear within a second or two. Retries without a hint now wait about 1, 2, 4 and 8 s (was 2.5, 5 and 10 s); the default `rateLimitMaxRetries` goes from 3 to 4, so the total time before giving up stays about the same. Upstream `Retry-After` hints are still followed. Plugin-only update.
+
 ## [0.2.20] - 2026-12-20
 
 - Faster agent loops that read screenshots back. Every step used to re-send every earlier screenshot, with no cache to absorb it, so a draw-render-inspect loop slowed down with each step. The plugin now forwards only the 2 newest tool-loop images and replaces older ones with a one-line note; images the user attached are always kept. New `historyImages` option (`0` keeps all, also `CLOUDBASE_BRIDGE_HISTORY_IMAGES`). No function redeploy is needed.

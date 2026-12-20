@@ -266,6 +266,17 @@ test("trimHistoryImages keeps human images and only the newest tool-loop screens
   assert.ok(_internal.trimHistoryImages(later, 1).messages.at(-1).content.some(p => p.type === "image_url"));
 });
 
+test("default 429 backoff retries fast first: about 1, 2, 4, 8 s over four retries", () => {
+  const cfg = _internal.resolveAccountConfig(fakeAuth(), {});
+  assert.equal(cfg.rateLimitBaseDelayMs, _internal.DEFAULT_RATE_LIMIT_BASE_DELAY_MS);
+  assert.equal(cfg.rateLimitMaxRetries, _internal.DEFAULT_RATE_LIMIT_MAX_RETRIES);
+  assert.equal(cfg.rateLimitMaxRetries, 4);
+  [1000, 2000, 4000, 8000].forEach((nominal, attempt) => {
+    const ms = _internal.computeBackoffMs(attempt, cfg.rateLimitBaseDelayMs);
+    assert.ok(ms >= nominal * 0.85 && ms <= nominal * 1.15, `attempt ${attempt}: ${ms} ms`);
+  });
+});
+
 test("bridge sends trimmed screenshots to aiProxy and honours historyImages", async () => {
   const messages = [{ role: "user", content: "draw a pelican" }];
   for (let n = 1; n <= 5; n += 1) messages.push(readCall(n), readResult(n), shot(n));

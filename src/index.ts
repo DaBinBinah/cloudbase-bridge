@@ -36,7 +36,7 @@
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
 
-export const PLUGIN_VERSION = "0.2.20" as const;
+export const PLUGIN_VERSION = "0.2.21" as const;
 
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
@@ -77,6 +77,15 @@ const OMITTED_IMAGE_NOTE =
   "[Earlier screenshot omitted by CloudBase Bridge to keep requests fast. Read the file again if you need to see it.]";
 /** Upstream limit enforced by aiProxy; extra tools are trimmed here so no redeploy is needed. */
 const MAX_FORWARDED_TOOLS = 128;
+/**
+ * Transient 429 backoff without a Retry-After hint: 1 s, 2 s, 4 s, 8 s.
+ * CloudBase's growth-plan 429s are short capacity blips (no hint, unrelated to
+ * request count, concurrency or tokens per minute in tests on 2026-12-20), so
+ * the first retry should be quick; four retries keep roughly the old total
+ * patience (2.5 + 5 + 10 s) before the error reaches the agent.
+ */
+const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 1_000;
+const DEFAULT_RATE_LIMIT_MAX_RETRIES = 4;
 const MAX_TOOL_NAME_LENGTH = 128;
 const USER_AGENT = `opencode-cloudbase-bridge/${PLUGIN_VERSION}`;
 
@@ -1101,14 +1110,14 @@ function resolveAccountConfig(
   const rateLimitMaxRetries =
     Number.isFinite(retriesRaw) && retriesRaw >= 0 && retriesRaw <= 6
       ? Math.floor(retriesRaw)
-      : 3;
+      : DEFAULT_RATE_LIMIT_MAX_RETRIES;
 
   const envBaseDelay = typeof process !== "undefined" ? Number(process.env?.CLOUDBASE_BRIDGE_429_BASE_DELAY_MS) : NaN;
   const baseDelayRaw = typeof mergedOptions.rateLimitBaseDelayMs === "number" ? mergedOptions.rateLimitBaseDelayMs : envBaseDelay;
   const rateLimitBaseDelayMs =
     Number.isFinite(baseDelayRaw) && baseDelayRaw >= 0 && baseDelayRaw <= 30_000
       ? Math.floor(baseDelayRaw)
-      : 2_500;
+      : DEFAULT_RATE_LIMIT_BASE_DELAY_MS;
 
   const queueTimeoutRaw = mergedOptions.queueTimeoutMs;
   const queueTimeoutMs =
@@ -1880,6 +1889,9 @@ export const _internal = {
   resolveAccountConfig,
   buildInvokeEvent,
   trimHistoryImages,
+  computeBackoffMs,
+  DEFAULT_RATE_LIMIT_BASE_DELAY_MS,
+  DEFAULT_RATE_LIMIT_MAX_RETRIES,
   DEFAULT_HISTORY_IMAGES,
   OMITTED_IMAGE_NOTE,
   normalizeCompletion,
