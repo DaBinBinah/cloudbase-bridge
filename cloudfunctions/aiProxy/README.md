@@ -10,7 +10,7 @@ during plugin login).
 
 This directory is the **chat-only source deployment** (including image input).
 For chat and image generation on one function use the [unified release ZIP](https://github.com/DaBinBinah/cloudbase-bridge/releases/download/v0.2.15/aiProxy-unified-with-deps.zip) instead. See the [deployment settings](../../README.md#models).
-Calling the SDK from a cloud function does not change the original caller's eligibility for [CloudBase gift quota](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance).
+In testing (December 2026), calls through this function were deducted from the growth-plan gift tokens. Tencent's [official source restrictions](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance) do not guarantee this for third-party callers and may change; check the actual charges in the CloudBase console.
 
 ## Files
 

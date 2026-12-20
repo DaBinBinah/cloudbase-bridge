@@ -69,7 +69,7 @@ The function returns one complete result; the plugin reshapes it into OpenAI Cha
 
 Image input follows the [official model list](https://docs.cloudbase.net/ai/available-models) and needs aiProxy 1.3.0 or later. Images go in user messages as OpenAI `image_url` parts (an `http(s)` link or a `data:image/...;base64` URL) and count toward the 6 MiB request size.
 
-Availability and billing depend on the environment. Under the [official source restrictions](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance), third-party calls from Magpie, including calls via cloud functions, are not eligible for the growth-plan text or image gift quota. They may use a paid plan or fail.
+Availability and billing depend on the environment. Tested in December 2026: calls through this plugin were deducted from the growth-plan gift tokens. Tencent's [official source restrictions](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance) still say third-party calls are not guaranteed to use the gift quota, and the policy may change, so check the actual charges in the CloudBase console.
 
 **DSH image generation (off by default, plugin 0.2.9+):** Chat-only users, including those on 0.2.4, don't need to change anything.
 
