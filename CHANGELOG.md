@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.22] - 2026-12-20
+
+- Rate-limited DeepSeek requests switch models. After two 429s on `deepseek-v4.1-flash-1017` or `deepseek-v4.1-flash`, the request moves to the other one; CloudBase gives each model its own resource pool and suggests switching models when one is full. The agent still sees the model it asked for, and the log names the switch. A sibling the function does not list or serve is skipped, and the original 429 is returned. New plugin toggle **Switch model when rate-limited** (`rate_limit_fallback`, on by default).
+- Outdated `aiProxy` is flagged. When the deployed function reports a version below 1.3.1, the log warns that replies longer than about 15 s will fail, and `ESOCKETTIMEDOUT` errors now say to redeploy `aiProxy`.
+- Docs: `hy3` and `hy4-preview` are marked retired in growth-plan phase 2 but still answered on 2026-12-20, so they stay in the catalog; larger requests are rate-limited more often.
+
 ## [0.2.21] - 2026-12-20
 
 - Shorter waits on CloudBase 429s. Tests on 2026-12-20 showed these 429s are brief capacity blips: they carry no `Retry-After` and do not follow request count, concurrency or tokens per minute, and most clear within a second or two. Retries without a hint now wait about 1, 2, 4 and 8 s (was 2.5, 5 and 10 s); the default `rateLimitMaxRetries` goes from 3 to 4, so the total time before giving up stays about the same. Upstream `Retry-After` hints are still followed. Plugin-only update.

@@ -62,8 +62,8 @@ The function returns one complete result; the plugin reshapes it into OpenAI Cha
 | --- | --- | --- |
 | `hy4-flash` | 1M | yes |
 | `hy4` | 1M | yes |
-| `hy4-preview` | 1M | not in the official list; images are forwarded (retired 2026-12-07, then served as `hy4`) |
-| `hy3` | 256K | no |
+| `hy4-preview` | 1M | not in the official list; images are forwarded. Marked retired in growth-plan phase 2 (then served as `hy4`); still answered on 2026-12-20 and may stop at any time |
+| `hy3` | 256K | no. Marked retired in growth-plan phase 2; still answered on 2026-12-20 and may stop at any time |
 | `deepseek-v4.1-flash` | 1M | yes |
 | `deepseek-v4.1-flash-1017` | 1M | yes |
 
@@ -149,6 +149,7 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 | `timeoutMs` | how long one function invocation may take | 150000 |
 | `maxConcurrency` | chat requests sent to the function at once per environment (image generation has its own lane). Keep 1 for new accounts | 1 |
 | `queueTimeoutMs` | how long a request may wait for a free slot before failing fast with `429 LOCAL_QUEUE_BUSY` instead of spinning; `0` means no limit | 90000 |
+| `rate_limit_fallback` | after two 429s on a DeepSeek model, retry on its sibling (`deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`); CloudBase gives each model its own resource pool. Also the **Switch model when rate-limited** toggle in the plugin panel | on |
 | `historyImages` | how many screenshots the agent read back through tools stay in the history; older ones become a one-line note. Images you attach yourself are always kept; `0` keeps them all | 2 |
 | `gatewayBaseUrl` | testing-only gateway URL override | unset |
 
@@ -161,6 +162,7 @@ Transient `429` responses use upstream `Retry-After` or, without it, local backo
 ## Known limitations
 
 - No true streaming: the upstream reply is one-shot, SSE is synthesized locally, so the first token only arrives when generation finishes. Long conversations wait longer (median about 17 s once a request exceeds 1 MB); compact the context or start a new session when it feels slow;
+- bigger requests are rate-limited more often (one long DSH session: about 37 % of attempts under 500 KB, 64 % above 800 KB); compact the conversation or start a new session past about 100k tokens;
 - agent loops multiply that wait: drawing an SVG and screenshotting it to self-check waits for a full reply at every step. The plugin sends only the 2 newest tool screenshots by default (`historyImages`), but the biggest saving is still to ask for a single pass ("no screenshot self-check") and lower the reasoning level;
 - tool calling needs aiProxy 1.1.0 or later — redeploy the function (`tcb fn deploy aiProxy --force`) after upgrading the plugin from 0.2.4 or earlier;
 - image input needs aiProxy 1.3.0 or later, on user messages only; `hy3` takes text only, and video / file input is not forwarded;

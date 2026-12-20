@@ -30,7 +30,7 @@
  * - `dist/` must be committed so the GitHub-topic discovery path can load
  *   the plugin straight from the repository.
  */
-export declare const PLUGIN_VERSION: "0.2.21";
+export declare const PLUGIN_VERSION: "0.2.22";
 /**
  * Model catalog (text chat models).
  *
@@ -102,6 +102,8 @@ interface PluginInput {
 }
 interface PluginOptions {
     envId?: string;
+    /** Retry a rate-limited DeepSeek request on its sibling model (default true). */
+    rate_limit_fallback?: boolean;
     functionName?: string;
     image_generation?: boolean;
     image_inline_preview?: boolean;
@@ -229,6 +231,8 @@ declare function sseResponse(completion: NormalizedCompletion, echoModel: string
 declare function jsonCompletionResponse(completion: NormalizedCompletion, echoModel: string): Response;
 declare function resolveAccountConfig(auth: AuthData | undefined | null, options: PluginOptions | undefined, inputMagpieOptions: Json | undefined): AccountConfig | null;
 declare function computeBackoffMs(attempt: number, baseDelayMs: number): number;
+/** Numeric dotted-version comparison ("1.3.0" < "1.3.1"); unparsable sorts as current. */
+declare function versionBelow(version: unknown, min: string): boolean;
 /**
  * Magpie/OpenCode plugin entry. Only this function and the `_internal`
  * object are exported from the module (every exported *function* is loaded
@@ -287,7 +291,7 @@ export declare const CloudbaseBridge: (input?: PluginInput, options?: PluginOpti
     };
 }>;
 export declare const _internal: {
-    PLUGIN_VERSION: "0.2.21";
+    PLUGIN_VERSION: "0.2.22";
     PROVIDER_ID: string;
     DEFAULT_FUNCTION_NAME: string;
     DEFAULT_TIMEOUT_MS: number;
@@ -302,6 +306,8 @@ export declare const _internal: {
     buildInvokeEvent: typeof buildInvokeEvent;
     trimHistoryImages: typeof trimHistoryImages;
     computeBackoffMs: typeof computeBackoffMs;
+    versionBelow: typeof versionBelow;
+    RATE_LIMIT_SIBLINGS: Readonly<Record<string, string>>;
     DEFAULT_RATE_LIMIT_BASE_DELAY_MS: number;
     DEFAULT_RATE_LIMIT_MAX_RETRIES: number;
     DEFAULT_HISTORY_IMAGES: number;

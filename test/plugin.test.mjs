@@ -266,6 +266,84 @@ test("trimHistoryImages keeps human images and only the newest tool-loop screens
   assert.ok(_internal.trimHistoryImages(later, 1).messages.at(-1).content.some(p => p.type === "image_url"));
 });
 
+/* ---------------- 0.2.22: rate-limit sibling fallback ---------------- */
+
+const DS = "deepseek-v4.1-flash-1017";
+const DS_SIBLING = "deepseek-v4.1-flash";
+const limited = () => Response.json({ error: { code: "429", message: "Request failed with status code 429" } });
+
+/** Gateway that rate-limits `busy` models and answers the rest; records each chat's model. */
+function siblingGateway(busy, { pingModels, notServed = [] } = {}) {
+  const models = [];
+  const gw = mockGateway(async (url, init) => {
+    const event = JSON.parse(init.body);
+    if (event.action === "ping") return Response.json({ ok: true, version: "1.3.3", models: pingModels, reasoningLevels: { [DS]: ["none", "high"], [DS_SIBLING]: ["none", "high"] } });
+    models.push(event.model);
+    if (notServed.includes(event.model)) return Response.json({ error: { code: "AI_MODEL_NOT_SUPPORTED", message: "not here" } });
+    return busy.includes(event.model) ? limited() : Response.json(aiProxyCompletion("ok from " + event.model));
+  });
+  return { gw, models };
+}
+
+test("a DeepSeek request rate-limited twice moves to its sibling and keeps the requested identity", async () => {
+  const send = await loaderFetch(await CloudbaseBridge({}, { rateLimitBaseDelayMs: 1 }), fakeAuth({ envId: "env-sibling-ok" }));
+  const { gw, models } = siblingGateway([DS]);
+  try {
+    const res = await send(chatBody({ model: `cloudbase/${DS}` }));
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.choices[0].message.content, `ok from ${DS_SIBLING}`);
+    assert.equal(json.model, `cloudbase/${DS}`, "the agent keeps seeing the model it asked for");
+    assert.deepEqual(models, [DS, DS, DS_SIBLING]);
+  } finally { gw.restore(); }
+});
+
+test("sibling fallback can be turned off and never applies to models without a sibling", async () => {
+  const off = await loaderFetch(await CloudbaseBridge({}, { rateLimitBaseDelayMs: 1, rateLimitMaxRetries: 2, rate_limit_fallback: false }), fakeAuth({ envId: "env-sibling-off" }));
+  const { gw, models } = siblingGateway([DS, "hy4"]);
+  try {
+    assert.equal((await off(chatBody({ model: DS }))).status, 429);
+    assert.deepEqual(models, [DS, DS, DS]);
+    const plain = await loaderFetch(await CloudbaseBridge({}, { rateLimitBaseDelayMs: 1, rateLimitMaxRetries: 2 }), fakeAuth({ envId: "env-sibling-none" }));
+    models.length = 0;
+    assert.equal((await plain(chatBody({ model: "hy4" }))).status, 429);
+    assert.deepEqual(models, ["hy4", "hy4", "hy4"]);
+  } finally { gw.restore(); }
+});
+
+test("an unavailable sibling returns the original 429 and is not tried again", async () => {
+  const send = await loaderFetch(await CloudbaseBridge({}, { rateLimitBaseDelayMs: 1 }), fakeAuth({ envId: "env-sibling-missing" }));
+  const { gw, models } = siblingGateway([DS], { notServed: [DS_SIBLING] });
+  try {
+    const first = await send(chatBody({ model: DS }));
+    assert.equal(first.status, 429, "a missing sibling must not turn a rate limit into a model rejection");
+    assert.deepEqual(models, [DS, DS, DS_SIBLING]);
+    await new Promise(r => setTimeout(r, 20)); // let the local cooldown expire
+    models.length = 0;
+    assert.equal((await send(chatBody({ model: DS }))).status, 429);
+    assert.ok(!models.includes(DS_SIBLING), "the unavailable sibling is remembered");
+  } finally { gw.restore(); }
+});
+
+test("a sibling missing from the function's ping list is never tried", async () => {
+  const send = await loaderFetch(await CloudbaseBridge({}, { rateLimitBaseDelayMs: 1, rateLimitMaxRetries: 2 }), fakeAuth({ envId: "env-sibling-unlisted" }));
+  const { gw, models } = siblingGateway([DS], { pingModels: [DS, "hy4"] });
+  try {
+    assert.equal((await send(chatBody({ model: DS, reasoning_effort: "high" }))).status, 429);
+    assert.deepEqual(models, [DS, DS, DS]);
+  } finally { gw.restore(); }
+});
+
+test("outdated aiProxy versions are detected and ESOCKETTIMEDOUT explains the fix", async () => {
+  assert.equal(_internal.versionBelow("1.3.0", "1.3.1"), true);
+  assert.equal(_internal.versionBelow("1.3.3", "1.3.1"), false);
+  assert.equal(_internal.versionBelow("1.10.0", "1.3.1"), false);
+  assert.equal(_internal.versionBelow(undefined, "1.3.1"), false);
+  const res = _internal.mapFunctionError({ code: "ESOCKETTIMEDOUT", message: "The model call failed (ESOCKETTIMEDOUT)." });
+  assert.equal(res.status, 502);
+  assert.match((await res.json()).error.message, /redeploy the latest aiProxy/);
+});
+
 test("default 429 backoff retries fast first: about 1, 2, 4, 8 s over four retries", () => {
   const cfg = _internal.resolveAccountConfig(fakeAuth(), {});
   assert.equal(cfg.rateLimitBaseDelayMs, _internal.DEFAULT_RATE_LIMIT_BASE_DELAY_MS);

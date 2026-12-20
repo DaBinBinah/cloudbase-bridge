@@ -36,7 +36,7 @@
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
 
-export const PLUGIN_VERSION = "0.2.21" as const;
+export const PLUGIN_VERSION = "0.2.22" as const;
 
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
@@ -85,6 +85,21 @@ const MAX_FORWARDED_TOOLS = 128;
  * patience (2.5 + 5 + 10 s) before the error reaches the agent.
  */
 const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 1_000;
+/**
+ * Same-family model a rate-limited chat request may move to. CloudBase
+ * documents that each model has its own resource pool and suggests switching
+ * models when one is saturated (docs.cloudbase.net/ai/ai-inspire-plan).
+ * Only pairs that are the same model line, with the same reasoning levels.
+ */
+const RATE_LIMIT_SIBLINGS: Readonly<Record<string, string>> = {
+  "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
+  "deepseek-v4.1-flash": "deepseek-v4.1-flash-1017",
+};
+/** 429s on the requested model before moving to its sibling. */
+const SIBLING_SWITCH_AFTER = 2;
+const FALLBACK_OPTION = "rate_limit_fallback";
+/** First aiProxy release whose SDK socket timeout is not the 15 s default. */
+const MIN_AIPROXY_VERSION = "1.3.1";
 const DEFAULT_RATE_LIMIT_MAX_RETRIES = 4;
 const MAX_TOOL_NAME_LENGTH = 128;
 const USER_AGENT = `opencode-cloudbase-bridge/${PLUGIN_VERSION}`;
@@ -245,6 +260,8 @@ interface PluginInput {
 
 interface PluginOptions {
   envId?: string;
+  /** Retry a rate-limited DeepSeek request on its sibling model (default true). */
+  rate_limit_fallback?: boolean;
   functionName?: string;
   image_generation?: boolean;
   image_inline_preview?: boolean;
@@ -576,6 +593,15 @@ function mapFunctionError(
       return errorResponse(502, message, { code, requestId: innerRequestId });
     case "FUNCTIONS_TIME_LIMIT_EXCEEDED":
       return errorResponse(502, message, { code, requestId: innerRequestId });
+    case "ESOCKETTIMEDOUT":
+    case "ETIMEDOUT":
+      // aiProxy before 1.3.1 left the SDK at its 15 s socket timeout, so every
+      // longer reply failed this way and the agent kept resending it.
+      return errorResponse(
+        502,
+        `The model call inside aiProxy timed out (${code}). If replies longer than about 15 s always fail, the deployed aiProxy is older than ${MIN_AIPROXY_VERSION}: redeploy the latest aiProxy (see docs/deploy-aiproxy.md). ${message}`,
+        { code, requestId: innerRequestId },
+      );
     default:
       return errorResponse(502, message, { code, requestId: innerRequestId });
   }
@@ -1282,6 +1308,36 @@ class QueueTimeoutError extends Error {
 
 const accountQueues = new Map<string, ConcurrencyQueue>();
 
+function accountKey(cfg: AccountConfig): string {
+  return `${cfg.envId}:${invokeUrl(cfg)}`;
+}
+
+/** Model ids the deployed function last advertised in ping, per account. */
+const accountModels = new Map<string, Set<string>>();
+/** Siblings that answered with a model-availability error, per account. */
+const unavailableSiblings = new Map<string, Set<string>>();
+
+function siblingFor(cfg: AccountConfig, model: string): string | undefined {
+  const sibling = RATE_LIMIT_SIBLINGS[model];
+  if (!sibling) return undefined;
+  const key = accountKey(cfg);
+  if (unavailableSiblings.get(key)?.has(sibling)) return undefined;
+  const known = accountModels.get(key);
+  return !known || known.has(sibling) ? sibling : undefined;
+}
+
+/** Numeric dotted-version comparison ("1.3.0" < "1.3.1"); unparsable sorts as current. */
+function versionBelow(version: unknown, min: string): boolean {
+  if (typeof version !== "string" || !/^\d+(\.\d+)*$/.test(version)) return false;
+  const a = version.split(".").map(Number);
+  const b = min.split(".").map(Number);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d !== 0) return d < 0;
+  }
+  return false;
+}
+
 /** Image generation gets its own lane so a 20 s generation never stalls chat. */
 function getAccountQueue(cfg: AccountConfig, lane: "chat" | "image" = "chat"): ConcurrencyQueue {
   const key = `${cfg.envId}:${invokeUrl(cfg)}${lane === "image" ? ":image" : ""}`;
@@ -1317,6 +1373,8 @@ interface BridgeContext {
   imageEnabled: () => boolean;
   inlineImageEnabled: () => boolean;
   saveImageEnabled: () => boolean;
+  /** Move a rate-limited request to its same-family sibling (default on). */
+  rateLimitFallbackEnabled?: () => boolean;
   imageDir: string;
 }
 
@@ -1396,10 +1454,30 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
 
   type Attempt = { response?: Response; functionResult?: unknown; requestId?: string; retryable429?: { retryAfterMs: number | null; response: Response }; delayMs?: number };
 
+  // Rate-limit fallback: after repeated 429s on the requested model, move the
+  // same request to its same-family sibling (its own CloudBase resource pool).
+  const fallbackOn = !isImage && this.rateLimitFallbackEnabled?.() !== false;
+  const sibling = fallbackOn ? RATE_LIMIT_SIBLINGS[model] : undefined;
+  // Re-checked at switch time: a ping during this request may have just listed the account's models.
+  const siblingUsable = () => !!sibling && siblingFor(cfg, model) === sibling && !queue.cooldown(sibling);
+  let activeModel = model;
+  let primary429s = 0;
+  let primary429: Response | undefined;
+  const switchToSibling = (why: string) => {
+    activeModel = sibling!;
+    event.model = sibling!;
+    if (payload) payload = JSON.stringify(event);
+    log("warn", `${model} ${why}; retrying on sibling model ${sibling}`);
+  };
+
   /** Runs once, inside the first slot: timeout, capability probes and payload. */
   const prepare = async (): Promise<Attempt | null> => {
       const cooling = queue.cooldown(model);
-      if (cooling) return { response: cooling };
+      if (cooling) {
+        if (!siblingUsable()) return { response: cooling };
+        primary429 = cooling;
+        switchToSibling("cooling down");
+      }
       // Start the invocation timeout only after acquiring a concurrency slot so
       // queued requests do not spend their timeout budget waiting in line.
       deadline = Date.now() + cfg.timeoutMs;
@@ -1451,7 +1529,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
         };
       }
 
-      log("debug", `invoke ${functionName} model=${model} stream=${stream} bytes=${payloadBytes}`);
+      log("debug", `invoke ${functionName} model=${activeModel} stream=${stream} bytes=${payloadBytes}`);
       return null;
   };
 
@@ -1546,19 +1624,27 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
           const early = await prepare();
           if (early) return early;
         } else {
-          const cooling = queue.cooldown(model);
+          const cooling = queue.cooldown(activeModel);
           if (cooling) return { response: cooling };
         }
         const res = await invokeOnce();
         // Record the cooldown before releasing the slot, so the next queued
         // request sees it instead of hitting the rate-limited model again.
         if (res.retryable429) {
-          res.delayMs = recordDelay(queue, model, res.retryable429.response, res.retryable429.retryAfterMs, attempt, cfg.rateLimitBaseDelayMs);
+          res.delayMs = recordDelay(queue, activeModel, res.retryable429.response, res.retryable429.retryAfterMs, attempt, cfg.rateLimitBaseDelayMs);
         }
         return res;
       }, cfg.queueTimeoutMs);
       if (!res.retryable429) { outcome = res; break; }
       const { response } = res.retryable429;
+      if (activeModel === model && sibling && attempt < cfg.rateLimitMaxRetries) {
+        primary429s += 1;
+        if (primary429s >= SIBLING_SWITCH_AFTER && siblingUsable()) {
+          primary429 = response;
+          switchToSibling(`was rate-limited ${primary429s} times`);
+          continue; // separate pool: no need to wait out the requested model's backoff
+        }
+      }
       const delayMs = res.delayMs ?? 0;
       if (attempt >= cfg.rateLimitMaxRetries || delayMs > MAX_INLINE_BACKOFF_MS || delayMs >= deadline - Date.now()) {
         outcome = { response };
@@ -1569,6 +1655,14 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
       do {
         await sleepAbortable(resumeAt - Date.now(), signal);
       } while (Date.now() < resumeAt);
+    }
+    if (outcome.response && primary429 && activeModel !== model && outcome.response.status === 404) {
+      // The sibling is not served here; remember that and report the original rate limit.
+      const key = accountKey(cfg);
+      if (!unavailableSiblings.has(key)) unavailableSiblings.set(key, new Set());
+      unavailableSiblings.get(key)!.add(activeModel);
+      log("warn", `sibling model ${activeModel} is unavailable here; returning the original rate limit`);
+      return primary429;
     }
     if (outcome.response) return outcome.response;
     functionResult = outcome.functionResult;
@@ -1618,7 +1712,7 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
   const totalTokens = completion.usage?.total_tokens;
   log(
     "info",
-    `invoke ok model=${model} stream=${stream} ${durationMs} ms tokens=${typeof totalTokens === "number" ? totalTokens : "n/a"}`,
+    `invoke ok model=${activeModel}${activeModel !== model ? ` (rate-limit fallback from ${model})` : ""} stream=${stream} ${durationMs} ms tokens=${typeof totalTokens === "number" ? totalTokens : "n/a"}`,
   );
 
   // Echo the model id exactly as the agent requested it (prefix included)
@@ -1678,7 +1772,11 @@ async function invokePing(cfg: AccountConfig, signal?: AbortSignal): Promise<Pin
   if (!isPlainObject(parsed) || parsed.ok !== true) {
     throw new Error("ping returned an unexpected body");
   }
-  return parsed as PingResult;
+  const ping = parsed as PingResult;
+  if (Array.isArray(ping.models)) {
+    accountModels.set(accountKey(cfg), new Set(ping.models.filter((m): m is string => typeof m === "string")));
+  }
+  return ping;
 }
 
 class PingHttpError extends Error {
@@ -1754,6 +1852,11 @@ export const CloudbaseBridge = async (
         label: "所有客户端都自动下载图片 / Save images for all clients",
         description: "Codex always saves generated images to ~/Downloads/CloudBase (or options.imageDownloadDir) and shows the local copy. Turn this on to also save for other clients; their replies gain the saved path.",
         default: false,
+      }, {
+        key: FALLBACK_OPTION,
+        label: "限流时换用同系列模型 / Switch model when rate-limited",
+        description: "When CloudBase keeps rate-limiting a DeepSeek model, retry the request on its sibling (deepseek-v4.1-flash-1017 ⇄ deepseek-v4.1-flash). Each model has its own CloudBase resource pool.",
+        default: true,
       }],
       methods: [
         {
@@ -1806,6 +1909,8 @@ export const CloudbaseBridge = async (
           cfg, log, imageEnabled,
           inlineImageEnabled: () => optionEnabled(INLINE_OPTION),
           saveImageEnabled: () => optionEnabled(SAVE_OPTION),
+          rateLimitFallbackEnabled: () => input.magpie?.option?.(PROVIDER_ID, FALLBACK_OPTION)
+            ?? (options[FALLBACK_OPTION] ?? magpieOptions?.[FALLBACK_OPTION]) !== false,
           imageDir: readMetadataString({ ...(magpieOptions ?? {}), ...options } as Json, "imageDownloadDir") ?? DEFAULT_IMAGE_DIR,
         };
         return {
@@ -1852,6 +1957,9 @@ export const CloudbaseBridge = async (
             out[id] = entry;
           }
           log("info", `account model list refreshed from aiProxy: ${pingModels.length} model(s)`);
+          if (versionBelow(ping.version, MIN_AIPROXY_VERSION)) {
+            log("warn", `aiProxy ${ping.version} is outdated: replies longer than about 15 s fail with ESOCKETTIMEDOUT. Redeploy aiProxy ${MIN_AIPROXY_VERSION} or later (see docs/deploy-aiproxy.md).`);
+          }
           return withImageModel(out, imageEnabled(), base);
         } catch (error) {
           const reason = error instanceof Error ? truncate(error.message, 160) : "unknown";
@@ -1890,6 +1998,8 @@ export const _internal = {
   buildInvokeEvent,
   trimHistoryImages,
   computeBackoffMs,
+  versionBelow,
+  RATE_LIMIT_SIBLINGS,
   DEFAULT_RATE_LIMIT_BASE_DELAY_MS,
   DEFAULT_RATE_LIMIT_MAX_RETRIES,
   DEFAULT_HISTORY_IMAGES,
