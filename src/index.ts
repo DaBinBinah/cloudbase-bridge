@@ -36,7 +36,7 @@
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
 
-export const PLUGIN_VERSION = "0.2.19" as const;
+export const PLUGIN_VERSION = "0.2.20" as const;
 
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
@@ -64,6 +64,17 @@ const DEFAULT_MAX_EVENT_BYTES = 6 * 1024 * 1024;
 const SSE_CHUNK_CHARS = 200;
 /** A request that cannot get a slot within this window fails fast instead of spinning. */
 const DEFAULT_QUEUE_TIMEOUT_MS = 90_000;
+/**
+ * Tool-loop images (screenshots an agent reads back after each tool step)
+ * kept in the forwarded history; older ones become a text note. Without a
+ * cache every step re-uploads every screenshot, which made long
+ * draw-render-inspect loops crawl. Images the human attached are never
+ * dropped. 0 disables trimming.
+ */
+const DEFAULT_HISTORY_IMAGES = 2;
+const MAX_HISTORY_IMAGES = 20;
+const OMITTED_IMAGE_NOTE =
+  "[Earlier screenshot omitted by CloudBase Bridge to keep requests fast. Read the file again if you need to see it.]";
 /** Upstream limit enforced by aiProxy; extra tools are trimmed here so no redeploy is needed. */
 const MAX_FORWARDED_TOOLS = 128;
 const MAX_TOOL_NAME_LENGTH = 128;
@@ -205,6 +216,8 @@ interface AccountConfig {
   rateLimitMaxRetries: number;
   rateLimitBaseDelayMs: number;
   queueTimeoutMs: number;
+  /** Tool-loop images kept in history; 0 keeps them all. */
+  historyImages: number;
   gatewayBaseUrl?: string; // advanced/testing override
 }
 
@@ -236,6 +249,8 @@ interface PluginOptions {
   rateLimitBaseDelayMs?: number;
   /** Max time a request waits for a free slot before failing fast with 429 (0 = no limit). */
   queueTimeoutMs?: number;
+  /** Most recent tool-loop images kept in history (default 2; 0 keeps all). */
+  historyImages?: number;
   gatewayBaseUrl?: string;
 }
 
@@ -599,8 +614,60 @@ function selectTools(tools: unknown[], toolChoice: unknown, messages: unknown[])
   return [...byName].filter(([name]) => keep.has(name)).map(([, tool]) => tool);
 }
 
-function buildInvokeEvent(body: ChatCompletionsBody, model: string): Json {
-  const event: Json = { action: "chat", model, messages: body.messages };
+function hasImagePart(message: unknown): message is Json & { content: unknown[] } {
+  return isPlainObject(message) && message.role === "user" && Array.isArray(message.content) &&
+    message.content.some(part => isPlainObject(part) && part.type === "image_url");
+}
+
+/**
+ * Replace image parts of older tool-loop user messages with a text note,
+ * keeping the `keep` most recent images. A user message counts as tool-loop
+ * output when the nearest earlier non-user message is a `tool` result (the
+ * agent read a file mid-turn); any other user message is the human's own
+ * input and keeps its images. Text parts are left untouched and the input
+ * array is never mutated. Returns the (possibly new) messages and how many
+ * images were dropped.
+ */
+function trimHistoryImages(messages: unknown[], keep: number): { messages: unknown[]; dropped: number } {
+  if (keep <= 0) return { messages, dropped: 0 };
+  const toolImageIndexes: number[] = [];
+  let afterTool = false;
+  messages.forEach((m, i) => {
+    if (!isPlainObject(m)) return;
+    if (m.role !== "user") { afterTool = m.role === "tool"; return; }
+    if (afterTool && hasImagePart(m)) toolImageIndexes.push(i);
+  });
+  let budget = keep;
+  const trimmed = new Set<number>();
+  for (let n = toolImageIndexes.length - 1; n >= 0; --n) {
+    const i = toolImageIndexes[n]!;
+    const count = (messages[i] as Json & { content: unknown[] }).content
+      .filter(part => isPlainObject(part) && part.type === "image_url").length;
+    if (budget >= count) budget -= count;
+    else { trimmed.add(i); budget = 0; }
+  }
+  if (trimmed.size === 0) return { messages, dropped: 0 };
+  let dropped = 0;
+  const out = messages.map((m, i) => {
+    if (!trimmed.has(i)) return m;
+    const msg = m as Json & { content: unknown[] };
+    const parts: unknown[] = [];
+    let noted = false;
+    for (const part of msg.content) {
+      if (isPlainObject(part) && part.type === "image_url") {
+        dropped += 1;
+        if (!noted) { parts.push({ type: "text", text: OMITTED_IMAGE_NOTE }); noted = true; }
+      } else {
+        parts.push(part);
+      }
+    }
+    return { ...msg, content: parts };
+  });
+  return { messages: out, dropped };
+}
+
+function buildInvokeEvent(body: ChatCompletionsBody, model: string, messages: unknown[] = body.messages): Json {
+  const event: Json = { action: "chat", model, messages };
   if (body.reasoning_effort != null) event.reasoning_effort = body.reasoning_effort;
   if (body.thinking != null) event.thinking = body.thinking;
   if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) {
@@ -1049,6 +1116,13 @@ function resolveAccountConfig(
       ? Math.floor(queueTimeoutRaw)
       : DEFAULT_QUEUE_TIMEOUT_MS;
 
+  const envHistoryImages = typeof process !== "undefined" ? Number(process.env?.CLOUDBASE_BRIDGE_HISTORY_IMAGES) : NaN;
+  const historyImagesRaw = typeof mergedOptions.historyImages === "number" ? mergedOptions.historyImages : envHistoryImages;
+  const historyImages =
+    Number.isInteger(historyImagesRaw) && historyImagesRaw >= 0 && historyImagesRaw <= MAX_HISTORY_IMAGES
+      ? historyImagesRaw
+      : DEFAULT_HISTORY_IMAGES;
+
   const gatewayBaseRaw = readMetadataString(mergedOptions, "gatewayBaseUrl");
 
   return {
@@ -1061,6 +1135,7 @@ function resolveAccountConfig(
     rateLimitMaxRetries,
     rateLimitBaseDelayMs,
     queueTimeoutMs,
+    historyImages,
     gatewayBaseUrl: gatewayBaseRaw,
   };
 }
@@ -1282,7 +1357,13 @@ async function bridgeFetch(this: BridgeContext, input: unknown, init?: { method?
   const imageClient: ImageClient = !isImage ? "plain"
     : isDshConversation(body.messages) ? "dsh" : isCodexConversation(body.messages) ? "codex" : "plain";
   const dshImage = imageClient === "dsh";
-  const event = isImage ? imageEvent(body.messages, imageClient) : buildInvokeEvent(body, model);
+  let chatMessages = body.messages;
+  if (!isImage) {
+    const trimmed = trimHistoryImages(body.messages, cfg.historyImages);
+    if (trimmed.dropped > 0) log("debug", `omitted ${trimmed.dropped} older tool-loop image(s) from history`);
+    chatMessages = trimmed.messages;
+  }
+  const event = isImage ? imageEvent(body.messages, imageClient) : buildInvokeEvent(body, model, chatMessages);
   if (!event) return errorResponse(400, "Image generation expects one unambiguous, non-empty text-only user prompt in the current turn.", { code: "INVALID_IMAGE_PROMPT" });
 
   // Measure payload size before entering the queue so oversized requests fail
@@ -1798,6 +1879,9 @@ export const _internal = {
   normalizeModel,
   resolveAccountConfig,
   buildInvokeEvent,
+  trimHistoryImages,
+  DEFAULT_HISTORY_IMAGES,
+  OMITTED_IMAGE_NOTE,
   normalizeCompletion,
   chunkText,
   sseResponse,

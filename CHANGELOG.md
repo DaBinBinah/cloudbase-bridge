@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.20] - 2026-12-20
+
+- Faster agent loops that read screenshots back. Every step used to re-send every earlier screenshot, with no cache to absorb it, so a draw-render-inspect loop slowed down with each step. The plugin now forwards only the 2 newest tool-loop images and replaces older ones with a one-line note; images the user attached are always kept. New `historyImages` option (`0` keeps all, also `CLOUDBASE_BRIDGE_HISTORY_IMAGES`). No function redeploy is needed.
+
 ## [0.2.19] - 2026-12-19
 
 - Long sessions no longer stall behind one request. During a 429 backoff the plugin releases its concurrency slot, so requests for other models keep moving; the cooldown is still recorded before the slot is released.

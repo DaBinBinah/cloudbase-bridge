@@ -239,6 +239,52 @@ test("bridge forwards image_url parts to aiProxy unchanged and counts them in th
   }
 });
 
+const img = (url) => ({ type: "image_url", image_url: { url } });
+const shot = (n) => ({ role: "user", content: [{ type: "text", text: `screenshot ${n}` }, img(`data:image/png;base64,${"A".repeat(8)}${n}`)] });
+const readCall = (n) => ({ role: "assistant", content: null, tool_calls: [{ id: `c${n}`, type: "function", function: { name: "read", arguments: "{}" } }] });
+const readResult = (n) => ({ role: "tool", tool_call_id: `c${n}`, content: "ok" });
+
+test("trimHistoryImages keeps human images and only the newest tool-loop screenshots", () => {
+  const human = { role: "user", content: [{ type: "text", text: "match this design" }, img("https://example.org/ref.png")] };
+  const messages = [{ role: "system", content: "sys" }, human];
+  for (let n = 1; n <= 4; n += 1) messages.push(readCall(n), readResult(n), shot(n));
+  const snapshot = structuredClone(messages);
+
+  const { messages: out, dropped } = _internal.trimHistoryImages(messages, 2);
+  assert.equal(dropped, 2);
+  assert.deepEqual(messages, snapshot, "input must not be mutated");
+  assert.deepEqual(out[1], human, "the human's own image is never dropped");
+  const shots = out.filter(m => m.role === "user" && m !== out[1]);
+  assert.deepEqual(shots.map(m => m.content.some(p => p.type === "image_url")), [false, false, true, true]);
+  assert.deepEqual(shots[0].content, [{ type: "text", text: "screenshot 1" }, { type: "text", text: _internal.OMITTED_IMAGE_NOTE }]);
+  assert.deepEqual(shots[3], snapshot.at(-1));
+
+  assert.equal(_internal.trimHistoryImages(messages, 0).messages, messages, "0 disables trimming");
+  assert.equal(_internal.trimHistoryImages(messages, 10).messages, messages, "nothing over budget, same array");
+  // A human message after a plain assistant reply is not tool output even when it follows earlier tool steps.
+  const later = [...messages, { role: "assistant", content: "done" }, shot(9)];
+  assert.ok(_internal.trimHistoryImages(later, 1).messages.at(-1).content.some(p => p.type === "image_url"));
+});
+
+test("bridge sends trimmed screenshots to aiProxy and honours historyImages", async () => {
+  const messages = [{ role: "user", content: "draw a pelican" }];
+  for (let n = 1; n <= 5; n += 1) messages.push(readCall(n), readResult(n), shot(n));
+  const imagesSent = (call) => JSON.parse(call.init.body).messages
+    .flatMap(m => Array.isArray(m.content) ? m.content : []).filter(p => p.type === "image_url").length;
+  const gw = mockGateway(async () => new Response(JSON.stringify(aiProxyCompletion("ok")), { status: 200 }));
+  try {
+    const def = await loaderFetch((await makePlugin()).hooks);
+    assert.equal((await def(chatBody({ model: "cloudbase/hy4", messages }))).status, 200);
+    assert.equal(imagesSent(gw.calls.at(-1)), _internal.DEFAULT_HISTORY_IMAGES);
+
+    const all = await loaderFetch((await makePlugin({ historyImages: 0 })).hooks);
+    assert.equal((await all(chatBody({ model: "cloudbase/hy4", messages }))).status, 200);
+    assert.equal(imagesSent(gw.calls.at(-1)), 5);
+  } finally {
+    gw.restore();
+  }
+});
+
 const WRITE_FILE_TOOL = {
   type: "function",
   function: { name: "write_file", description: "Write a file", parameters: { type: "object", properties: { path: { type: "string" } } } },

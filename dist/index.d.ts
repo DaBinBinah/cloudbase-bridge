@@ -30,7 +30,7 @@
  * - `dist/` must be committed so the GitHub-topic discovery path can load
  *   the plugin straight from the repository.
  */
-export declare const PLUGIN_VERSION: "0.2.19";
+export declare const PLUGIN_VERSION: "0.2.20";
 /**
  * Model catalog (text chat models).
  *
@@ -79,6 +79,8 @@ interface AccountConfig {
     rateLimitMaxRetries: number;
     rateLimitBaseDelayMs: number;
     queueTimeoutMs: number;
+    /** Tool-loop images kept in history; 0 keeps them all. */
+    historyImages: number;
     gatewayBaseUrl?: string;
 }
 interface PluginInput {
@@ -113,6 +115,8 @@ interface PluginOptions {
     rateLimitBaseDelayMs?: number;
     /** Max time a request waits for a free slot before failing fast with 429 (0 = no limit). */
     queueTimeoutMs?: number;
+    /** Most recent tool-loop images kept in history (default 2; 0 keeps all). */
+    historyImages?: number;
     gatewayBaseUrl?: string;
 }
 interface ChatCompletionsBody {
@@ -179,7 +183,20 @@ declare function mapGatewayError(status: number, body: {
  * ({ error: { code, message } } inside a 200 response).
  */
 declare function mapFunctionError(err: Json, requestId?: string): Response;
-declare function buildInvokeEvent(body: ChatCompletionsBody, model: string): Json;
+/**
+ * Replace image parts of older tool-loop user messages with a text note,
+ * keeping the `keep` most recent images. A user message counts as tool-loop
+ * output when the nearest earlier non-user message is a `tool` result (the
+ * agent read a file mid-turn); any other user message is the human's own
+ * input and keeps its images. Text parts are left untouched and the input
+ * array is never mutated. Returns the (possibly new) messages and how many
+ * images were dropped.
+ */
+declare function trimHistoryImages(messages: unknown[], keep: number): {
+    messages: unknown[];
+    dropped: number;
+};
+declare function buildInvokeEvent(body: ChatCompletionsBody, model: string, messages?: unknown[]): Json;
 /** Codex (desktop app, CLI, IDE) sends its base instructions as a system/developer message. */
 declare function isCodexConversation(messages: unknown[]): boolean;
 declare function sniffImageExtension(bytes: Uint8Array): string | null;
@@ -269,7 +286,7 @@ export declare const CloudbaseBridge: (input?: PluginInput, options?: PluginOpti
     };
 }>;
 export declare const _internal: {
-    PLUGIN_VERSION: "0.2.19";
+    PLUGIN_VERSION: "0.2.20";
     PROVIDER_ID: string;
     DEFAULT_FUNCTION_NAME: string;
     DEFAULT_TIMEOUT_MS: number;
@@ -282,6 +299,9 @@ export declare const _internal: {
     normalizeModel: typeof normalizeModel;
     resolveAccountConfig: typeof resolveAccountConfig;
     buildInvokeEvent: typeof buildInvokeEvent;
+    trimHistoryImages: typeof trimHistoryImages;
+    DEFAULT_HISTORY_IMAGES: number;
+    OMITTED_IMAGE_NOTE: string;
     normalizeCompletion: typeof normalizeCompletion;
     chunkText: typeof chunkText;
     sseResponse: typeof sseResponse;
