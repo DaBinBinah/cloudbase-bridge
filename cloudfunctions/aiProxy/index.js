@@ -480,7 +480,7 @@ function newCompletionId() {
   return "chatcmpl-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
 }
 
-function normalizeUsage(usage, result) {
+function extractCacheTokens(usage, rawUsage) {
   const toInt = (value) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0);
   const isObj = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
   const firstInt = (...values) => {
@@ -490,11 +490,6 @@ function normalizeUsage(usage, result) {
     }
     return 0;
   };
-  let rawUsage = null;
-  if (result && Array.isArray(result.rawResponses) && result.rawResponses.length > 0) {
-    const raw = result.rawResponses[result.rawResponses.length - 1];
-    if (isObj(raw) && isObj(raw.usage)) rawUsage = raw.usage;
-  }
   const details = isObj(usage) && isObj(usage.prompt_tokens_details) ? usage.prompt_tokens_details : null;
   const rawDetails = isObj(rawUsage) && isObj(rawUsage.prompt_tokens_details) ? rawUsage.prompt_tokens_details : null;
   const cachedTokens = firstInt(
@@ -517,6 +512,53 @@ function normalizeUsage(usage, result) {
     rawUsage && rawUsage.cacheCreationInputTokens,
     rawUsage && rawUsage.cache_write_tokens,
   );
+  return { cachedTokens, cacheWriteTokens };
+}
+
+function mergeUsageObjects(previousUsage, deltaUsage) {
+  const toInt = (value) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0);
+  const isObj = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  const mergeDetails = (prev, delta) => {
+    if (!isObj(prev) && !isObj(delta)) return undefined;
+    const prevObj = isObj(prev) ? prev : {};
+    const deltaObj = isObj(delta) ? delta : {};
+    const merged = {};
+    for (const key of Object.keys({ ...prevObj, ...deltaObj })) {
+      const sum = toInt(prevObj[key]) + toInt(deltaObj[key]);
+      merged[key] = sum;
+    }
+    return merged;
+  };
+  const merged = { ...previousUsage, ...deltaUsage };
+  for (const key of Object.keys({ ...previousUsage, ...deltaUsage })) {
+    if (key === "prompt_tokens_details" || key === "completion_tokens_details") continue;
+    merged[key] = toInt(previousUsage[key]) + toInt(deltaUsage[key]);
+  }
+  const promptDetails = mergeDetails(previousUsage && previousUsage.prompt_tokens_details, deltaUsage && deltaUsage.prompt_tokens_details);
+  if (promptDetails) merged.prompt_tokens_details = promptDetails;
+  else delete merged.prompt_tokens_details;
+  const completionDetails = mergeDetails(previousUsage && previousUsage.completion_tokens_details, deltaUsage && deltaUsage.completion_tokens_details);
+  if (completionDetails) merged.completion_tokens_details = completionDetails;
+  else delete merged.completion_tokens_details;
+  return merged;
+}
+
+function normalizeUsage(usage, result) {
+  const toInt = (value) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0);
+  const isObj = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  const firstInt = (...values) => {
+    for (const value of values) {
+      const n = toInt(value);
+      if (n > 0) return n;
+    }
+    return 0;
+  };
+  let rawUsage = null;
+  if (result && Array.isArray(result.rawResponses) && result.rawResponses.length > 0) {
+    const raw = result.rawResponses[result.rawResponses.length - 1];
+    if (isObj(raw) && isObj(raw.usage)) rawUsage = raw.usage;
+  }
+  const { cachedTokens, cacheWriteTokens } = extractCacheTokens(usage, rawUsage);
   const promptTokens = firstInt(usage && usage.prompt_tokens, usage && usage.inputTokens, rawUsage && rawUsage.prompt_tokens, rawUsage && rawUsage.inputTokens);
   const completionTokens = firstInt(usage && usage.completion_tokens, usage && usage.outputTokens, rawUsage && rawUsage.completion_tokens, rawUsage && rawUsage.outputTokens);
   const normalized = {
@@ -720,7 +762,8 @@ async function callModel(params, requestId) {
         const answer = buildChatCompletion(recovered, params.model, requestId, params.messages.length);
         // Recovery is text-only; never introduce an unrequested tool into the next thinking turn.
         const selected = answer.choices[0].message.tool_calls ? completion : answer;
-        selected.usage = Object.fromEntries(Object.keys(answer.usage).map(key => [key, answer.usage[key] + completion.usage[key]]));
+        // Merge numerically, and merge nested detail objects instead of string-concatenating them.
+        selected.usage = mergeUsageObjects(answer.usage, completion.usage);
         return { completion: selected };
       } catch {
         // The first call completed and was billed. Do not turn it into a retryable failure.
@@ -782,6 +825,8 @@ exports._internal = {
   buildGenerateInput,
   buildChatCompletion,
   normalizeUsage,
+  extractCacheTokens,
+  mergeUsageObjects,
   errorEnvelope,
   pingResult,
   safeErrorMessage,

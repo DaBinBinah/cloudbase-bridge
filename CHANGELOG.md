@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+- `aiProxy` now forwards prompt-cache accounting in `usage`:
+  `prompt_tokens_details.cached_tokens`, plus `cache_write_tokens` when the
+  upstream reports Anthropic-style cache creation. Usage normalization used to
+  rebuild the usage object from three fields, so clients saw a cache hit rate of
+  zero on every request even when the provider served the prompt from its
+  prefix cache. `prompt_tokens` still counts the whole prompt, cached prefix
+  included, so token totals do not move; only the missing detail is added.
+
 ## [0.2.23] - 2026-12-20
 
 - Rate-limit model switching now covers Hunyuan 4: `hy4` ⇄ `hy4-flash`, and `hy4-preview` → `hy4` (its official successor). Switching stays within one model line: DeepSeek to DeepSeek, Hunyuan 4 to Hunyuan 4. `hy3` never switches (smaller context, no image input). The switch follows the models the deployed function serves, not the models ticked in Magpie; turn it off with **Switch model when rate-limited**.
