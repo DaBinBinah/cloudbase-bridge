@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.24] - 2026-12-24
+
+- Docs: 12月24号更新接口后，可正常使用小程序成长计划的10亿免费Token。After the December 24 update, the growth plan's 1 billion free tokens work normally through this plugin. Checked the same day with `deepseek-v4.1-flash-1017`: 200,336 tokens came off the gift quota and no plan resource points were used. No behavior change, and no need to redeploy the cloud function.
+
 ## [0.2.23] - 2026-12-20
 
 - Rate-limit model switching now covers Hunyuan 4: `hy4` ⇄ `hy4-flash`, and `hy4-preview` → `hy4` (its official successor). Switching stays within one model line: DeepSeek to DeepSeek, Hunyuan 4 to Hunyuan 4. `hy3` never switches (smaller context, no image input). The switch follows the models the deployed function serves, not the models ticked in Magpie; turn it off with **Switch model when rate-limited**.

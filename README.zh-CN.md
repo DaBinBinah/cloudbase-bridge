@@ -16,6 +16,8 @@
 
 > 社区项目：不是腾讯或 Magpie 的官方项目。云函数和 API Key 都在你自己的账号里。
 
+🎉 **12月24号更新接口后，可正常使用小程序成长计划的10亿免费Token。**
+
 ## 先别被名词吓到
 
 其实就三步：
@@ -69,7 +71,7 @@ Agent ─► magpie 网关 ─► 插件 ── POST /v1/functions/aiProxy ─�
 
 图片输入以[官方模型列表](https://docs.cloudbase.net/ai/available-models)为准，需要 aiProxy 1.3.0 及以上。图片放在 user 消息里，用 OpenAI 的 `image_url` 格式（`http(s)` 链接或 `data:image/...;base64` 地址），大小计入 6 MiB 的请求上限。
 
-模型和计费以当前环境为准。实测（2026-12）：通过本插件调用，扣的是成长计划赠送的 token。腾讯的[官方调用来源规则](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance)保留了「第三方调用不保证抵扣赠送额度」的说法，政策可能调整，请以云开发控制台的实际扣费记录为准。
+模型和计费以当前环境为准。实测（2026-12-24，`deepseek-v4.1-flash-1017`）：通过本插件调用，扣的是成长计划赠送的 token，没有扣套餐资源点。腾讯的[官方调用来源规则](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance)仍写明只有小程序发起的调用等来源才抵扣赠送额度，平台可能随时调整，请以云开发控制台的实际扣费记录为准。
 
 **DSH 生图（插件 0.2.9 起支持，默认关闭）：** 只用聊天的用户，包括仍在用 0.2.4 的用户，都不用改配置、升级插件或重新部署。
 

@@ -16,6 +16,8 @@ You drop one small `aiProxy` cloud function into your own CloudBase environment.
 
 > Community project: not affiliated with Magpie or Tencent Cloud, and not reviewed or curated by Magpie. The cloud function and API Key stay in your own accounts.
 
+🎉 **12月24号更新接口后，可正常使用小程序成长计划的10亿免费Token。** After the December 24 update, the Mini Program growth plan's 1 billion free tokens work normally through this plugin.
+
 ## The short version
 
 It really is three steps:
@@ -69,7 +71,7 @@ The function returns one complete result; the plugin reshapes it into OpenAI Cha
 
 Image input follows the [official model list](https://docs.cloudbase.net/ai/available-models) and needs aiProxy 1.3.0 or later. Images go in user messages as OpenAI `image_url` parts (an `http(s)` link or a `data:image/...;base64` URL) and count toward the 6 MiB request size.
 
-Availability and billing depend on the environment. Tested in December 2026: calls through this plugin were deducted from the growth-plan gift tokens. Tencent's [official source restrictions](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance) still say third-party calls are not guaranteed to use the gift quota, and the policy may change, so check the actual charges in the CloudBase console.
+Availability and billing depend on the environment. Tested on 2026-12-24 with `deepseek-v4.1-flash-1017`: calls through this plugin were deducted from the growth-plan gift tokens, not from plan resource points. Tencent's [official source restrictions](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance) still limit the gift quota to calls started by a mini program and a few other sources, and enforcement may change at any time, so check the actual charges in the CloudBase console.
 
 **DSH image generation (off by default, plugin 0.2.9+):** Chat-only users, including those on 0.2.4, don't need to change anything.
 

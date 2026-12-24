@@ -1,6 +1,6 @@
 {
   "name": "opencode-cloudbase-bridge",
-  "version": "0.2.23",
+  "version": "0.2.24",
   "description": "Magpie/OpenCode provider plugin that bridges Tencent CloudBase models through a user-deployed aiProxy cloud function (OpenAI Chat Completions compatible, SSE synthesized client-side)",
   "type": "module",
   "main": "./dist/plugin.js",
