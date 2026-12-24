@@ -9,6 +9,8 @@ model rejections, no account marking), **429 for quota/concurrency**, 502/504
 for failures. Error messages never contain your API Key, conversation
 content, or full headers; `requestId` is preserved for support tickets.
 
+> **Plugin 0.3.0 and later call the CloudBase AI API directly.** Advice below about deploying, renaming or updating `aiProxy` (sections 1, 7 and 8, and parts of the others) applies only when **Chat through the cloud function** is on, or to image generation.
+
 Since aiProxy 1.2.0, failures from the SDK or the model keep their `code`
 but carry a generic message. The original message is in the function log
 (CloudBase console → 云函数 → aiProxy → 日志), under
@@ -34,27 +36,16 @@ with that name in that environment (from the
 
 ## 2. `AI_CHANNEL_NOT_ALLOWED` (HTTP 403)
 
-**Since 2026-12-24 the usual cause is the caller, not the function.** Calls from
-Magpie do not start from a mini program, so they [cannot use the gift quota](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance).
-With a resource-point plan, turn on 套餐抵扣 for the model under AI → 生文模型 in
-the CloudBase console; usage then consumes plan points. Plugins before 0.2.25
-show this as `The model call failed (403)` with HTTP 502.
-
-**Meaning.** CloudBase refused the AI channel. Growth-plan gift quota is only
-spendable from CloudBase SDK channels; the
-[official notice](https://docs.cloudbase.net/ai/ai-inspire-plan-new-models)
-requires `createModel("cloudbase")` + the listed model ids. If aiProxy was
-copied from older sample code that calls `/v1/ai/*` over HTTP or uses the
-legacy default group (`hunyuan-v3`), the channel check rejects it.
+**Meaning.** CloudBase will not bill this call to the model. Since 2026-12-24,
+calls from Magpie [cannot use the growth-plan gift quota](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance),
+with or without a cloud function; they need plan resource points. Plugins
+before 0.2.25 show this as `The model call failed (403)` with HTTP 502.
 
 **Fix.**
-- Redeploy the aiProxy from this repository — it uses
-  `ai.createModel("cloudbase").generateText(...)` via `@cloudbase/node-sdk`
-  (an allowed channel).
-- Make sure the function runs **inside CloudBase** (an Event Function in the
-  same environment), not from a random external host.
-- Direct HTTP calls to `/v1/ai/*` will keep failing with this code — that is
-  the channel restriction this whole project routes around.
+- In the CloudBase console, open AI → 生文模型 and turn on 套餐抵扣 (plan
+  deduction) for the model. It takes up to 5 minutes to apply.
+- If the switch cannot be turned on, your plan does not cover that model. The
+  personal plan covers Hunyuan models but not DeepSeek; use `hy4-flash`.
 
 ## 3. `AI_MODEL_NOT_SUPPORTED` / `MODEL_NOT_ALLOWED` (HTTP 404)
 
@@ -71,13 +62,9 @@ possible layers:
    don't have it).
 
 **Fix.**
-- Use a confirmed growth-plan id: `hy3`, `hy4-preview`, `deepseek-v4.1-flash`
-  (checked 2026-11-09; re-check the official notice).
-  `deepseek-v4.1-flash-1017` is enabled by default because I verified it in
-  my own environment (2026-11); it is not in the official notice — if your
-  environment answers `AI_MODEL_NOT_SUPPORTED`, trust your environment, not
-  this catalog.
-- If you intentionally enabled an extra model in your environment, add it to
+- Use `hy4-flash` or `hy4`. `hy3` goes offline at 00:00 on 2026-12-30, and
+  `hy4-preview` may stop at any time.
+- In cloud-function mode, if you enabled an extra model, add it to
   the function env var `AI_PROXY_ALLOWED_MODELS` (comma-separated) and
   enable it in your Magpie/OpenCode provider config.
 - `m provider test cloudbase <model>` is the quickest way to isolate one model.
@@ -125,10 +112,10 @@ wrong-type API Key (`PERMISSION_DENIED`), or an intercepted call
 - Agent-side aborts (user pressed escape) simply cancel the request — no
   error payload, nothing to fix.
 
-**Also remember:** this bridge is one-shot upstream — long generations run to
-completion inside one function invocation. Very long outputs may still hit
-the 120 s ceiling; use a faster model (`deepseek-v4.1-flash`) or trim
-context.
+**Direct calls (0.3.0 and later)** stream, so a long reply is not cut off while
+data keeps arriving; `timeoutMs` only limits how long nothing arrives. In
+cloud-function mode the whole reply must finish inside one invocation, so very
+long outputs can still hit the 120 s ceiling.
 
 ## 6. Quota / concurrency (HTTP 429)
 
@@ -141,9 +128,9 @@ context.
 
 **Fix.**
 - For a confirmed quota error, check the billed plan and its balance. A bare 429 is not evidence that you need to buy tokens.
-- From plugin 0.2.22, a request rate-limited twice moves to another version of the same model (`deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`; from 0.2.23 also `hy4` ⇄ `hy4-flash` and `hy4-preview` → `hy4`): CloudBase gives each model its own resource pool and [suggests switching models](https://docs.cloudbase.net/ai/ai-inspire-plan) when one is full. The log says `retrying on sibling model`. Turn it off with the plugin option **Switch model when rate-limited** (`rate_limit_fallback: false`).
+- From plugin 0.2.22, a request rate-limited twice moves to another version of the same model (`deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`; from 0.2.23 also `hy4` → `hy4-flash` and `hy4-preview` → `hy4`): CloudBase gives each model its own resource pool and [suggests switching models](https://docs.cloudbase.net/ai/ai-inspire-plan) when one is full. The log says `retrying on sibling model`. Turn it off with the plugin option **Switch model when rate-limited** (`rate_limit_fallback: false`).
 - Bigger requests are rate-limited more often (in one long DSH session: about 37 % of attempts under 500 KB, 64 % above 800 KB). Compact the conversation or start a new session when it passes about 100k tokens.
-- For a concurrency error, set the CloudBase account's concurrency to **1** in Magpie so requests wait their turn. If multiple gateways or clients use the same environment, their in-flight calls still add up; one gateway's queue cannot serialize the others.
+- For a concurrency error (the personal plan ran one request at a time in testing), set the CloudBase account's concurrency to **1** in Magpie so requests wait their turn. If multiple gateways or clients use the same environment, their in-flight calls still add up; one gateway's queue cannot serialize the others.
 
 ## 7. `INVALID_FUNCTION_JSON` / `INVALID_FUNCTION_RESPONSE` (HTTP 502)
 
@@ -169,7 +156,8 @@ function, leave it untouched — that is the runtime-injected value. Only set
 
 ## 9. Request too large (HTTP 413 `PAYLOAD_TOO_LARGE`, or `INVALID_REQUEST` "Conversation too large" / "Too many messages")
 
-**Meaning.** The conversation is over a size limit. Plugin 0.2.7 with
+**Meaning.** The conversation is over a size limit. Direct calls (plugin 0.3.0
+and later) take up to about 13 MB per request. In cloud-function mode, plugin 0.2.7 with
 aiProxy 1.2.1 take up to 6 MiB per request (the CloudBase synchronous event
 size) and 10 000 messages. Plugin 0.2.6 and older stop at 512 KiB; aiProxy
 1.2.0 and older stop at 128 messages / 400 000 chars.
@@ -193,15 +181,15 @@ message.
 ## Quick diagnosis recipe
 
 ```bash
-# 1. Does the function exist and answer?
-tcb fn invoke aiProxy --params '{"action":"ping"}'
-
-# 2. Does the gateway accept your key? (use a throwaway copy, then delete it)
-curl -s "https://YOUR-ENV-ID.api.tcloudbasegateway.com/v1/functions/aiProxy" \
+# 1. Do the environment ID, API Key and plan deduction work? (uses a few tokens)
+curl -s "https://YOUR-ENV-ID.api.tcloudbasegateway.com/v1/ai/cloudbase/chat/completions" \
   -H "Authorization: Bearer YOUR-API-KEY" -H "content-type: application/json" \
-  -d '{"action":"ping"}'
+  -d '{"model":"hy4-flash","messages":[{"role":"user","content":"hi"}]}'
+
+# 2. Cloud-function mode only: does the function answer?
+tcb fn invoke aiProxy --params '{"action":"ping"}'
 
 # 3. What does Magpie think of the plugin?
 magpie plugin --json
-m provider test cloudbase hy3   # inside the sandbox recipe from the README
+m provider test cloudbase hy4-flash   # inside the sandbox recipe from the README
 ```

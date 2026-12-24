@@ -9,7 +9,7 @@
  *   node scripts/mock-ai-proxy.mjs [--port 8787] [--error FUNCTIONS_NOT_FOUND]
  *
  * Then run the plugin against it with a gatewayBaseUrl override, e.g.:
- *   magpie plugin options <plugin> '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
+ *   magpie plugin options <plugin> '{"gatewayBaseUrl":"http://127.0.0.1:8787","use_cloud_function":true}'
  *
  * (Testing only — never point the option at an untrusted endpoint; all
  * traffic, including your API key in the Authorization header, goes there.)

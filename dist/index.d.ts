@@ -1,21 +1,20 @@
 /**
  * CloudBase Bridge — Magpie/OpenCode provider plugin.
  *
- * Bridges Tencent CloudBase (Tencent CloudBase, "Mini Program Growth Plan")
- * models into an OpenCode-compatible provider by invoking a user-deployed
- * cloud function (default name: `aiProxy`) through the official CloudBase
- * HTTP function-invocation endpoint:
+ * Chat requests go straight to the OpenAI-compatible CloudBase AI endpoint:
  *
- *   POST https://{envId}.api.tcloudbasegateway.com/v1/functions/{name}
+ *   POST https://{envId}.api.tcloudbasegateway.com/v1/ai/cloudbase/chat/completions
  *   Authorization: Bearer <CloudBase API Key>
  *
- * The growth-plan quota is only spendable from CloudBase SDK channels; direct
- * calls to the HTTP AI model endpoints (`/v1/ai/...`) are rejected with
- * `AI_CHANNEL_NOT_ALLOWED`. The cloud function therefore calls the model with
- * `@cloudbase/node-sdk` (`ai.createModel("cloudbase")` + `generateText`) and
- * returns a one-shot OpenAI-compatible JSON. This plugin adapts that JSON
- * into OpenAI Chat Completions responses and synthesizes SSE frames when the
- * agent requested `stream: true`.
+ * Usage is deducted from the environment's plan (resource points), so the
+ * model needs plan deduction (套餐抵扣) turned on in the CloudBase console.
+ *
+ * Until 0.2.x every request went through a user-deployed cloud function
+ * (`aiProxy`), because the growth-plan gift quota was not spendable over
+ * HTTP. Since 2026-12-24 that quota is limited to calls started by a mini
+ * program, which leaves the function without a purpose for chat. It remains
+ * available behind the `use_cloud_function` option, and image generation
+ * (functions connected to another image provider) always uses it.
  *
  * Magpie plugin contract (verified against https://usemagpie.ai/docs/zh/plugins
  * on 2026-11-09):
@@ -30,7 +29,7 @@
  * - `dist/` must be committed so the GitHub-topic discovery path can load
  *   the plugin straight from the repository.
  */
-export declare const PLUGIN_VERSION: "0.2.26";
+export declare const PLUGIN_VERSION: "0.3.0";
 /**
  * Model catalog (text chat models).
  *
@@ -107,6 +106,8 @@ interface PluginOptions {
     functionName?: string;
     image_generation?: boolean;
     show_restricted_models?: boolean;
+    /** Send chat through the deployed aiProxy function instead of the AI API. */
+    use_cloud_function?: boolean;
     image_inline_preview?: boolean;
     image_save_local?: boolean;
     /** Directory for saved images; `~` expands to the home directory. */
@@ -153,6 +154,7 @@ declare function isValidEnvId(envId: string): boolean;
 declare function isValidFunctionName(name: string): boolean;
 declare function gatewayBase(cfg: AccountConfig): string;
 declare function invokeUrl(cfg: AccountConfig, name?: string): string;
+declare function directUrl(cfg: AccountConfig): string;
 /**
  * Combine the agent's AbortSignal with our own timeout. Uses
  * AbortSignal.any when available (Bun and modern Node do), otherwise a
@@ -181,6 +183,12 @@ declare function mapGatewayError(status: number, body: {
     message?: string;
     requestId?: string;
 }, functionName?: string): Response;
+/** Map an error answered by the CloudBase AI API (direct mode). */
+declare function mapDirectError(status: number, body: {
+    code?: string;
+    message?: string;
+    requestId?: string;
+}): Response;
 /**
  * Map an error envelope returned by aiProxy itself
  * ({ error: { code, message } } inside a 200 response).
@@ -200,6 +208,8 @@ declare function trimHistoryImages(messages: unknown[], keep: number): {
     dropped: number;
 };
 declare function buildInvokeEvent(body: ChatCompletionsBody, model: string, messages?: unknown[]): Json;
+/** Chat Completions body for the direct AI API. */
+declare function buildDirectBody(body: ChatCompletionsBody, model: string, messages: unknown[]): Json;
 /** Codex (desktop app, CLI, IDE) sends its base instructions as a system/developer message. */
 declare function isCodexConversation(messages: unknown[]): boolean;
 declare function sniffImageExtension(bytes: Uint8Array): string | null;
@@ -292,7 +302,7 @@ export declare const CloudbaseBridge: (input?: PluginInput, options?: PluginOpti
     };
 }>;
 export declare const _internal: {
-    PLUGIN_VERSION: "0.2.26";
+    PLUGIN_VERSION: "0.3.0";
     PROVIDER_ID: string;
     DEFAULT_FUNCTION_NAME: string;
     DEFAULT_TIMEOUT_MS: number;
@@ -305,6 +315,9 @@ export declare const _internal: {
     normalizeModel: typeof normalizeModel;
     resolveAccountConfig: typeof resolveAccountConfig;
     buildInvokeEvent: typeof buildInvokeEvent;
+    buildDirectBody: typeof buildDirectBody;
+    directUrl: typeof directUrl;
+    mapDirectError: typeof mapDirectError;
     trimHistoryImages: typeof trimHistoryImages;
     computeBackoffMs: typeof computeBackoffMs;
     versionBelow: typeof versionBelow;

@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.3.0] - 2026-12-24
+
+- **Chat no longer needs a cloud function.** The plugin calls the CloudBase AI API directly with the environment ID and API Key you already saved. Since plugin calls are now paid with plan points either way, the `aiProxy` step only added cost and delay. Existing users update the plugin and refresh models; no new sign-in is needed.
+- **Replies stream as they are generated.** Before, nothing appeared until the whole reply was finished. A stream that breaks off early is reported as an error instead of looking like a short answer, and a reply that keeps arriving is not cut off by `timeoutMs`.
+- `hy4-flash`, `hy4` and `hy4-preview` gain a **Low** thinking level, and thinking levels no longer depend on the deployed function.
+- The request limit rises from 6 MiB to about 13 MB, images included.
+- When rate-limited, `hy4-flash` no longer switches to `hy4`, which costs about 5–6 times as many points. `hy4` → `hy4-flash` and the DeepSeek pair still switch.
+- A request holds its place in the queue until its stream ends, because the personal plan ran only one request at a time in testing.
+- New toggle **Chat through the cloud function** (`use_cloud_function`, off by default) restores the 0.2.x route. Image generation still uses the function.
+
 ## [0.2.26] - 2026-12-24
 
 - Docs only: the READMEs now start with how to turn on plan deduction (套餐抵扣), and estimate what 40,000 resource points buy: about 70M tokens on `hy4-flash` or 12M on `hy4` in typical use.

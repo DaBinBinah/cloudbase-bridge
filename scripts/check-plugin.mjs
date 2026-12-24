@@ -133,7 +133,7 @@ ok("auth hook shape: provider id, api method, prompts", () => {
 // Spin up the mock gateway and run the loader end-to-end through it.
 const server = await startMockGateway();
 const baseUrl = `http://127.0.0.1:${server.address().port}`;
-const hooksLive = await CloudbaseBridge(input, { gatewayBaseUrl: baseUrl });
+const hooksLive = await CloudbaseBridge(input, { gatewayBaseUrl: baseUrl, use_cloud_function: true });
 const auth = { type: "api", key: TEST_KEY, metadata: { envId: "env-mock", region: "cn", functionName: "aiProxy" } };
 
 await okAsync("loader returns baseURL + fetch for a signed-in account", async () => {

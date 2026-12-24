@@ -9,7 +9,16 @@ import assert from "node:assert/strict";
 import * as publicModule from "../dist/plugin.js";
 import * as pluginModule from "../dist/index.js";
 
-const { CloudbaseBridge, _internal, PLUGIN_VERSION } = pluginModule;
+const { CloudbaseBridge: RealBridge, _internal, PLUGIN_VERSION } = pluginModule;
+
+/** This file covers the optional cloud-function mode; test/direct.test.mjs covers the default. */
+const CloudbaseBridge = (input = {}, options = {}) => {
+  const option = input?.magpie?.option;
+  const magpie = option
+    ? { ...input.magpie, option: (provider, key) => key === "use_cloud_function" || option(provider, key) }
+    : input?.magpie;
+  return RealBridge({ ...input, ...(magpie && { magpie }) }, { use_cloud_function: true, ...options });
+};
 
 const TEST_KEY = "test-apikey-not-a-real-secret";
 
@@ -87,10 +96,10 @@ async function loaderFetch(hooks, auth = fakeAuth()) {
 
 test("public entry exports only the plugin function; internals stay out of it", () => {
   assert.deepEqual(Object.keys(publicModule).sort(), ["CloudbaseBridge"]);
-  assert.equal(publicModule.CloudbaseBridge, CloudbaseBridge);
+  assert.equal(publicModule.CloudbaseBridge, RealBridge);
   const internalKeys = Object.keys(pluginModule).sort();
   assert.deepEqual(internalKeys, ["CloudbaseBridge", "PLUGIN_VERSION", "_internal"]);
-  assert.equal(typeof CloudbaseBridge, "function");
+  assert.equal(typeof RealBridge, "function");
   assert.equal(typeof _internal, "object");
   assert.ok(!("server" in _internal), "_internal must not look like a { server } export");
   assert.equal(typeof PLUGIN_VERSION, "string");
@@ -329,7 +338,7 @@ test("a DeepSeek request rate-limited twice moves to its sibling and keeps the r
 
 test("Hunyuan 4 models switch within Hunyuan 4 only, never across families", async () => {
   assert.deepEqual(Object.entries(_internal.RATE_LIMIT_SIBLINGS).filter(([a, b]) => a.startsWith("hy") !== b.startsWith("hy")), []);
-  for (const [requested, sibling] of [["hy4", "hy4-flash"], ["hy4-flash", "hy4"], ["hy4-preview", "hy4"]]) {
+  for (const [requested, sibling] of [["hy4", "hy4-flash"], ["hy4-preview", "hy4"]]) {
     const send = await loaderFetch(await CloudbaseBridge({}, { rateLimitBaseDelayMs: 1 }), fakeAuth({ envId: `env-sibling-${requested}` }));
     const { gw, models } = siblingGateway([requested]);
     try {

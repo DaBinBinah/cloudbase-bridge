@@ -1,21 +1,20 @@
 /**
  * CloudBase Bridge — Magpie/OpenCode provider plugin.
  *
- * Bridges Tencent CloudBase (Tencent CloudBase, "Mini Program Growth Plan")
- * models into an OpenCode-compatible provider by invoking a user-deployed
- * cloud function (default name: `aiProxy`) through the official CloudBase
- * HTTP function-invocation endpoint:
+ * Chat requests go straight to the OpenAI-compatible CloudBase AI endpoint:
  *
- *   POST https://{envId}.api.tcloudbasegateway.com/v1/functions/{name}
+ *   POST https://{envId}.api.tcloudbasegateway.com/v1/ai/cloudbase/chat/completions
  *   Authorization: Bearer <CloudBase API Key>
  *
- * The growth-plan quota is only spendable from CloudBase SDK channels; direct
- * calls to the HTTP AI model endpoints (`/v1/ai/...`) are rejected with
- * `AI_CHANNEL_NOT_ALLOWED`. The cloud function therefore calls the model with
- * `@cloudbase/node-sdk` (`ai.createModel("cloudbase")` + `generateText`) and
- * returns a one-shot OpenAI-compatible JSON. This plugin adapts that JSON
- * into OpenAI Chat Completions responses and synthesizes SSE frames when the
- * agent requested `stream: true`.
+ * Usage is deducted from the environment's plan (resource points), so the
+ * model needs plan deduction (套餐抵扣) turned on in the CloudBase console.
+ *
+ * Until 0.2.x every request went through a user-deployed cloud function
+ * (`aiProxy`), because the growth-plan gift quota was not spendable over
+ * HTTP. Since 2026-12-24 that quota is limited to calls started by a mini
+ * program, which leaves the function without a purpose for chat. It remains
+ * available behind the `use_cloud_function` option, and image generation
+ * (functions connected to another image provider) always uses it.
  *
  * Magpie plugin contract (verified against https://usemagpie.ai/docs/zh/plugins
  * on 2026-11-09):
@@ -34,7 +33,7 @@
  * Version & constants (single source of truth; no imports allowed —  *
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
-export const PLUGIN_VERSION = "0.2.26";
+export const PLUGIN_VERSION = "0.3.0";
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
 const PROVIDER_ID = "cloudbase";
@@ -43,6 +42,8 @@ const DEFAULT_FUNCTION_NAME = "aiProxy";
 const IMAGE_MODEL = "hy-image-v3.5-preview";
 const IMAGE_FUNCTION = "generateImage";
 const IMAGE_OPTION = "image_generation";
+/** Send chat through the deployed aiProxy function, as 0.2.x did. */
+const FUNCTION_OPTION = "use_cloud_function";
 /**
  * Listing only. Since 2026-12-24 CloudBase refuses plugin calls that would use
  * the growth-plan gift quota; the personal plan cannot turn on plan deduction
@@ -65,6 +66,8 @@ const IMAGE_ENTRY = {
 const DEFAULT_TIMEOUT_MS = 150_000; // gateway invoke waits for the function; keep above the recommended 120 s function timeout
 // A CloudBase event function takes a synchronous event of up to 6 MB.
 const DEFAULT_MAX_EVENT_BYTES = 6 * 1024 * 1024;
+/** Direct API: a 12 MiB body was accepted on 2026-12-24; larger ones are untested. */
+const DIRECT_MAX_BODY_BYTES = 13 * 1024 * 1024;
 const SSE_CHUNK_CHARS = 200;
 /** A request that cannot get a slot within this window fails fast instead of spinning. */
 const DEFAULT_QUEUE_TIMEOUT_MS = 90_000;
@@ -99,8 +102,9 @@ const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 1_000;
 const RATE_LIMIT_SIBLINGS = {
     "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
     "deepseek-v4.1-flash": "deepseek-v4.1-flash-1017",
+    // One way only: hy4 costs about six times as many plan points as hy4-flash,
+    // so a rate limit must not move a request to the dearer model.
     "hy4": "hy4-flash",
-    "hy4-flash": "hy4",
     // hy4-preview is officially succeeded by hy4.
     "hy4-preview": "hy4",
 };
@@ -114,6 +118,17 @@ const MAX_TOOL_NAME_LENGTH = 128;
 const USER_AGENT = `opencode-cloudbase-bridge/${PLUGIN_VERSION}`;
 const GATEWAY_SUFFIX_CN = ".api.tcloudbasegateway.com";
 const GATEWAY_SUFFIX_INTL = ".api.intl.tcloudbasegateway.com";
+/** Thinking levels offered per model when calling the API directly. */
+const HY4_LEVELS = ["none", "low", "high"];
+const DEEPSEEK_LEVELS = ["none", "low", "high", "max"];
+const DIRECT_LEVELS = {
+    "hy4-flash": HY4_LEVELS,
+    "hy4": HY4_LEVELS,
+    "hy4-preview": HY4_LEVELS,
+    "hy3": HY4_LEVELS,
+    "deepseek-v4.1-flash": DEEPSEEK_LEVELS,
+    "deepseek-v4.1-flash-1017": DEEPSEEK_LEVELS,
+};
 const MODEL_CATALOG = {
     "hy4-flash": { name: "Hunyuan 4 Flash", context: 1_000_000, output: 16_384, verified: true, image: true },
     "hy4": { name: "Hunyuan 4", context: 1_000_000, output: 16_384, verified: true, image: true },
@@ -177,6 +192,20 @@ function accountModelEntry(id, base) {
         if (isPlainObject(template[key]))
             entry[key] = {};
     }
+    return entry;
+}
+/** Advertise the thinking levels a client may choose; mutates and returns `entry`. */
+function withLevels(entry, levels) {
+    if (levels.length === 0)
+        return entry;
+    if (isPlainObject(entry.capabilities))
+        entry.capabilities = { ...entry.capabilities, reasoning: true };
+    else
+        entry.reasoning = true;
+    const variants = isPlainObject(entry.variants) ? entry.variants : {};
+    entry.variants = Object.fromEntries(levels.map(level => [level, {
+            ...(isPlainObject(variants[level]) ? variants[level] : {}), reasoningEffort: level,
+        }]));
     return entry;
 }
 function withImageModel(models, enabled, base) {
@@ -243,6 +272,9 @@ function gatewayBase(cfg) {
 }
 function invokeUrl(cfg, name = cfg.functionName) {
     return `${gatewayBase(cfg)}/v1/functions/${encodeURIComponent(name)}`;
+}
+function directUrl(cfg) {
+    return `${gatewayBase(cfg)}/v1/ai/cloudbase/chat/completions`;
 }
 /**
  * Combine the agent's AbortSignal with our own timeout. Uses
@@ -314,6 +346,15 @@ function parseGatewayErrorBody(text) {
     try {
         const parsed = JSON.parse(text);
         if (isPlainObject(parsed)) {
+            // The model service answers { error: { code, message, message_zh } }.
+            if (isPlainObject(parsed.error)) {
+                const { code, message, message_zh: zh } = parsed.error;
+                return {
+                    code: typeof code === "string" || typeof code === "number" ? String(code) : undefined,
+                    message: [zh, message].filter((m) => typeof m === "string" && m.length > 0).join(" ") || undefined,
+                    requestId: typeof parsed.requestId === "string" ? parsed.requestId : undefined,
+                };
+            }
             return {
                 code: typeof parsed.code === "string" ? parsed.code : undefined,
                 message: typeof parsed.message === "string" ? parsed.message : undefined,
@@ -376,6 +417,29 @@ function mapGatewayError(status, body, functionName = DEFAULT_FUNCTION_NAME) {
             return errorResponse(status >= 500 ? 502 : status, `CloudBase request failed (code: ${code}). Upstream: ${upstream}`, { code, requestId });
     }
 }
+function refusedCallMessage(code, upstream) {
+    return `CloudBase 拒绝了这次模型调用（${code}）。自 2026-12-24 起，经插件的调用不能再使用成长计划赠送额度；请在云开发控制台「AI → 生文模型」打开该模型的「套餐抵扣」（需资源点套餐，会消耗资源点）。 CloudBase refused this model call: since 2026-12-24 plugin calls cannot use the growth-plan gift quota. Turn on plan deduction for the model in the CloudBase console (resource-point plan required; uses points). ${upstream}`;
+}
+/** Map an error answered by the CloudBase AI API (direct mode). */
+function mapDirectError(status, body) {
+    const code = body.code ?? `HTTP_${status}`;
+    const upstream = truncate(body.message ?? "(no message)", 400);
+    const options = { code, requestId: body.requestId };
+    if (code === "AI_CHANNEL_NOT_ALLOWED")
+        return errorResponse(403, refusedCallMessage(code, upstream), options);
+    if (/^AI_MODEL_(NOT_SUPPORTED|DISABLED|NOT_FOUND)$/.test(code)) {
+        return errorResponse(404, `CloudBase does not serve this model in the environment (code: ${code}). Check that it is listed and 套餐抵扣 is on under AI → 生文模型. Upstream: ${upstream}`, options);
+    }
+    if (status === 401 || code === "INVALID_CREDENTIALS") {
+        return errorResponse(401, `CloudBase rejected the API key (code: ${code}). Sign in again with a valid server-side API Key of this environment. Upstream: ${upstream}`, options);
+    }
+    if (PERMANENT_QUOTA_CODES.has(code)) {
+        return errorResponse(429, `CloudBase AI quota exceeded (code: ${code}). Check the plan's remaining resource points in the console. Upstream: ${upstream}`, options);
+    }
+    if (status === 429)
+        return errorResponse(429, `CloudBase rate limit reached (code: ${code}). Upstream: ${upstream}`, options);
+    return errorResponse(status >= 500 ? 502 : status, `CloudBase AI request failed (code: ${code}). Upstream: ${upstream}`, options);
+}
 /**
  * Map an error envelope returned by aiProxy itself
  * ({ error: { code, message } } inside a 200 response).
@@ -401,7 +465,7 @@ function mapFunctionError(err, requestId) {
             if (err.ok === false) {
                 return errorResponse(403, `CloudBase 拒绝了这次生图（${code}）。自 2026-12-24 起，经插件的调用不能再使用成长计划赠送额度，套餐资源点也不能抵扣生图。 CloudBase refused this image request: plugin calls cannot use the growth-plan gift quota since 2026-12-24, and plan points do not cover image generation. ${message}`, { code, requestId: innerRequestId });
             }
-            return errorResponse(403, `CloudBase 拒绝了这次模型调用（${code}）。自 2026-12-24 起，经插件的调用不能再使用成长计划赠送额度；请在云开发控制台「AI → 生文模型」打开该模型的「套餐抵扣」（需资源点套餐，会消耗资源点）。 CloudBase refused this model call: since 2026-12-24 plugin calls cannot use the growth-plan gift quota. Turn on plan deduction for the model in the CloudBase console (resource-point plan required; uses points). ${message}`, { code, requestId: innerRequestId });
+            return errorResponse(403, refusedCallMessage(code, message), { code, requestId: innerRequestId });
         case "429":
         case "EXCEED_TOKEN_QUOTA_LIMIT":
         case "EXCEED_QUOTA":
@@ -565,6 +629,158 @@ function buildInvokeEvent(body, model, messages = body.messages) {
         }
     }
     return event;
+}
+/** Nearest level the model offers for a requested effort; undefined when it has none. */
+function directEffort(model, effort) {
+    const levels = DIRECT_LEVELS[model];
+    if (!levels || typeof effort !== "string")
+        return undefined;
+    if (levels.includes(effort))
+        return effort;
+    if (effort === "no_think")
+        return "none";
+    if (effort === "minimal")
+        return "low";
+    if (effort === "medium")
+        return "high";
+    return ["xhigh", "max", "ultra"].includes(effort) ? levels.at(-1) : undefined;
+}
+/** One message in the shape the AI API takes; unknown fields are dropped. */
+function directMessage(message) {
+    if (!isPlainObject(message))
+        return message;
+    const role = message.role === "developer" ? "system" : message.role;
+    let content = message.content ?? "";
+    if (Array.isArray(content) && content.every(part => isPlainObject(part) && part.type === "text" && typeof part.text === "string")) {
+        content = content.map(part => part.text).join("\n");
+    }
+    const out = { role, content };
+    if (role === "assistant") {
+        if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0)
+            out.tool_calls = message.tool_calls;
+        // Thinking models want the reasoning of earlier tool turns back.
+        if (typeof message.reasoning_content === "string" && message.reasoning_content)
+            out.reasoning_content = message.reasoning_content;
+    }
+    if (role === "tool")
+        out.tool_call_id = message.tool_call_id;
+    return out;
+}
+/** Chat Completions body for the direct AI API. */
+function buildDirectBody(body, model, messages) {
+    const event = buildInvokeEvent(body, model, messages);
+    const out = { model, messages: messages.map(directMessage), stream: body.stream === true };
+    if (out.stream)
+        out.stream_options = { include_usage: true };
+    if (event.temperature !== undefined)
+        out.temperature = event.temperature;
+    if (event.topP !== undefined)
+        out.top_p = event.topP;
+    if (event.maxTokens !== undefined)
+        out.max_tokens = event.maxTokens;
+    if (event.tools)
+        out.tools = event.tools;
+    if (event.toolChoice !== undefined)
+        out.tool_choice = event.toolChoice;
+    const mode = isPlainObject(body.thinking) ? body.thinking.type : undefined;
+    const effort = mode === "disabled" ? "none" : directEffort(model, body.reasoning_effort);
+    if (effort === "none")
+        out.thinking = { type: "disabled" };
+    else if (effort) {
+        out.thinking = { type: "enabled" };
+        out.reasoning_effort = effort;
+    }
+    else if (mode === "enabled")
+        out.thinking = { type: "enabled" };
+    return out;
+}
+/**
+ * Forward an upstream SSE stream, replacing the model id with the one the
+ * agent asked for. `onChunk` runs for every network chunk (idle timer) and
+ * `onEnd` exactly once, however the stream finishes. A connection that closes
+ * before any finish_reason is reported as an error, not as a short answer.
+ */
+function relayStream(upstream, echoModel, hooks) {
+    const reader = upstream.getReader();
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    let buffer = "";
+    let finished = false;
+    let done = false;
+    let totalTokens;
+    let ended = false;
+    const end = (ok) => {
+        if (ended)
+            return;
+        ended = true;
+        hooks.onEnd({ ok, totalTokens });
+    };
+    const relayLine = (line) => {
+        if (!line.startsWith("data:"))
+            return line;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") {
+            done = true;
+            return "data: [DONE]";
+        }
+        try {
+            const frame = JSON.parse(data);
+            if (!isPlainObject(frame))
+                return line;
+            if (isPlainObject(frame.error))
+                finished = true;
+            if (Array.isArray(frame.choices)) {
+                if (frame.choices.some(c => isPlainObject(c) && typeof c.finish_reason === "string" && c.finish_reason))
+                    finished = true;
+                frame.model = echoModel;
+            }
+            if (isPlainObject(frame.usage) && typeof frame.usage.total_tokens === "number")
+                totalTokens = frame.usage.total_tokens;
+            return `data: ${JSON.stringify(frame)}`;
+        }
+        catch {
+            return line;
+        }
+    };
+    return new ReadableStream({
+        async pull(controller) {
+            try {
+                for (;;) {
+                    const { done: closed, value } = await reader.read();
+                    if (closed) {
+                        const rest = buffer + decoder.decode();
+                        let tail = rest ? `${relayLine(rest.replace(/\r$/, ""))}\n\n` : "";
+                        if (!done && !finished)
+                            throw new Error("CloudBase closed the stream before the reply was complete");
+                        if (!done)
+                            tail += "data: [DONE]\n\n";
+                        if (tail)
+                            controller.enqueue(encoder.encode(tail));
+                        end(true);
+                        controller.close();
+                        return;
+                    }
+                    hooks.onChunk();
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split("\n");
+                    buffer = lines.pop() ?? "";
+                    if (lines.length === 0)
+                        continue;
+                    controller.enqueue(encoder.encode(lines.map(l => relayLine(l.replace(/\r$/, ""))).join("\n") + "\n"));
+                    return;
+                }
+            }
+            catch (error) {
+                end(false);
+                controller.error(error);
+                void reader.cancel(error).catch(() => undefined);
+            }
+        },
+        async cancel(reason) {
+            end(false);
+            await reader.cancel(reason).catch(() => undefined);
+        },
+    });
 }
 function textContent(content) {
     return typeof content === "string" ? content.trim()
@@ -1070,6 +1286,10 @@ class ConcurrencyQueue {
         this.resumeAt.delete(model);
         return undefined;
     }
+    /**
+     * Run `task` in a slot. When its result carries `slotUntil`, the slot stays
+     * taken until that promise settles (a streamed reply is still in flight).
+     */
     async run(limit, signal, task, maxWaitMs = 0) {
         if (signal?.aborted)
             throw signal.reason ?? new Error("aborted");
@@ -1108,10 +1328,7 @@ class ConcurrencyQueue {
         else {
             this.active += 1;
         }
-        try {
-            return await task();
-        }
-        finally {
+        const release = () => {
             const next = this.waiters.shift();
             if (next) {
                 next.grant();
@@ -1119,6 +1336,18 @@ class ConcurrencyQueue {
             else {
                 this.active -= 1;
             }
+        };
+        let slotUntil;
+        try {
+            const result = await task();
+            slotUntil = result?.slotUntil;
+            return result;
+        }
+        finally {
+            if (slotUntil)
+                void slotUntil.then(release, release);
+            else
+                release();
         }
     }
 }
@@ -1235,14 +1464,21 @@ async function bridgeFetch(input, init) {
             log("debug", `omitted ${trimmed.dropped} older tool-loop image(s) from history`);
         chatMessages = trimmed.messages;
     }
-    const event = isImage ? imageEvent(body.messages, imageClient) : buildInvokeEvent(body, model, chatMessages);
+    // Image generation only exists behind a function.
+    const direct = !isImage && this.functionMode?.() !== true;
+    if (direct && !MODEL_CATALOG[model].image && chatMessages.some(hasImagePart)) {
+        return errorResponse(400, `Model ${model} takes text only. Use hy4-flash or hy4 for images, or remove the image from the conversation.`, { code: "IMAGE_INPUT_NOT_SUPPORTED" });
+    }
+    const maxBytes = direct ? DIRECT_MAX_BODY_BYTES : DEFAULT_MAX_EVENT_BYTES;
+    const event = isImage ? imageEvent(body.messages, imageClient)
+        : direct ? buildDirectBody(body, model, chatMessages) : buildInvokeEvent(body, model, chatMessages);
     if (!event)
         return errorResponse(400, "Image generation expects one unambiguous, non-empty text-only user prompt in the current turn.", { code: "INVALID_IMAGE_PROMPT" });
     // Measure payload size before entering the queue so oversized requests fail
     // immediately without occupying or waiting for a concurrency slot.
     const preProbeBytes = new TextEncoder().encode(JSON.stringify(event)).byteLength;
-    if (preProbeBytes > DEFAULT_MAX_EVENT_BYTES) {
-        return errorResponse(413, `Conversation payload too large (${preProbeBytes} bytes; limit ${DEFAULT_MAX_EVENT_BYTES} bytes). Trim the history and retry.`, { code: "PAYLOAD_TOO_LARGE" });
+    if (preProbeBytes > maxBytes) {
+        return errorResponse(413, `Conversation payload too large (${preProbeBytes} bytes; limit ${maxBytes} bytes). Trim the history and retry.`, { code: "PAYLOAD_TOO_LARGE" });
     }
     const queue = getAccountQueue(cfg, isImage ? "image" : "chat");
     let functionName = cfg.functionName;
@@ -1281,7 +1517,7 @@ async function bridgeFetch(input, init) {
         deadline = Date.now() + cfg.timeoutMs;
         timeoutSignal = AbortSignal.timeout(cfg.timeoutMs);
         signal = combineSignals(init?.signal, timeoutSignal);
-        if (!isImage && (event.reasoning_effort != null || event.thinking != null)) {
+        if (!isImage && !direct && (event.reasoning_effort != null || event.thinking != null)) {
             try {
                 const ping = await invokePing(cfg, signal);
                 if (Array.isArray(ping.models) && !ping.models.includes(model)) {
@@ -1322,15 +1558,111 @@ async function bridgeFetch(input, init) {
         }
         payload = JSON.stringify(event);
         const payloadBytes = new TextEncoder().encode(payload).byteLength;
-        if (payloadBytes > DEFAULT_MAX_EVENT_BYTES) {
+        if (payloadBytes > maxBytes) {
             return {
-                response: errorResponse(413, `Conversation payload too large (${payloadBytes} bytes; limit ${DEFAULT_MAX_EVENT_BYTES} bytes). Trim the history and retry.`, { code: "PAYLOAD_TOO_LARGE" }),
+                response: errorResponse(413, `Conversation payload too large (${payloadBytes} bytes; limit ${maxBytes} bytes). Trim the history and retry.`, { code: "PAYLOAD_TOO_LARGE" }),
             };
         }
-        log("debug", `invoke ${functionName} model=${activeModel} stream=${stream} bytes=${payloadBytes}`);
+        log("debug", `invoke ${direct ? "AI API" : functionName} model=${activeModel} stream=${stream} bytes=${payloadBytes}`);
         return null;
     };
+    /**
+     * One direct API call. The timeout covers the wait for the response and then
+     * each silent gap, so a long reply that keeps streaming is never cut off.
+     */
+    const invokeDirect = async () => {
+        const idle = new AbortController();
+        let timer;
+        const arm = () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => idle.abort(new Error(`CloudBase sent nothing for ${Math.round(cfg.timeoutMs / 1000)} s`)), cfg.timeoutMs);
+        };
+        const finish = (attempt) => { clearTimeout(timer); return attempt; };
+        arm();
+        try {
+            const upstream = await fetch(directUrl(cfg), {
+                method: "POST",
+                headers: {
+                    "content-type": "application/json",
+                    accept: stream ? "text/event-stream" : "application/json",
+                    "user-agent": USER_AGENT,
+                    authorization: `Bearer ${cfg.apiKey}`,
+                },
+                body: payload,
+                signal: combineSignals(init?.signal, idle.signal),
+            });
+            if (!upstream.ok) {
+                const bodyObj = parseGatewayErrorBody(await upstream.text().catch(() => ""));
+                log("warn", `AI API failed status=${upstream.status} code=${bodyObj.code ?? "-"}`);
+                return finish(rateLimitResult(mapDirectError(upstream.status, bodyObj), upstream, bodyObj.code));
+            }
+            const done = (totalTokens) => log("info", `AI API ok model=${activeModel}${activeModel !== model ? ` (rate-limit fallback from ${model})` : ""} stream=${stream} ${Date.now() - startedAt} ms tokens=${typeof totalTokens === "number" ? totalTokens : "n/a"}`);
+            if (upstream.body && /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "")) {
+                let releaseSlot = () => { };
+                const slotUntil = new Promise(resolve => { releaseSlot = resolve; });
+                // Also free the slot when nobody reads or cancels the reply any more.
+                idle.signal.addEventListener("abort", () => releaseSlot(), { once: true });
+                init?.signal?.addEventListener("abort", () => { clearTimeout(timer); releaseSlot(); }, { once: true });
+                const relayed = relayStream(upstream.body, rawModel, {
+                    onChunk: arm,
+                    onEnd: ({ ok, totalTokens }) => {
+                        clearTimeout(timer);
+                        releaseSlot();
+                        if (ok)
+                            done(totalTokens);
+                        else
+                            log("warn", `AI API stream ended early model=${activeModel}`);
+                    },
+                });
+                return {
+                    slotUntil,
+                    response: new Response(relayed, {
+                        status: 200,
+                        headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", "x-accel-buffering": "no" },
+                    }),
+                };
+            }
+            const text = await upstream.text();
+            let parsed;
+            try {
+                parsed = JSON.parse(text);
+            }
+            catch {
+                parsed = undefined;
+            }
+            if (isPlainObject(parsed) && isPlainObject(parsed.error)) {
+                const bodyObj = parseGatewayErrorBody(text);
+                const status = /^429|LIMIT|QUOTA/i.test(bodyObj.code ?? "") ? 429 : 502;
+                return finish(rateLimitResult(mapDirectError(status, bodyObj), upstream, bodyObj.code));
+            }
+            const completion = normalizeCompletion(parsed);
+            if (!completion) {
+                log("error", "AI API returned an unexpected response");
+                return finish({ response: errorResponse(502, "CloudBase returned a reply without `choices[0].message`.", { code: "INVALID_UPSTREAM_RESPONSE" }) });
+            }
+            // Keep the cache and reasoning details for usage statistics.
+            const usage = parsed.usage;
+            if (completion.usage && isPlainObject(usage))
+                completion.usage = { ...usage, ...completion.usage };
+            done(completion.usage?.total_tokens);
+            return finish({ response: stream ? sseResponse(completion, rawModel) : jsonCompletionResponse(completion, rawModel) });
+        }
+        catch (error) {
+            clearTimeout(timer);
+            if (init?.signal?.aborted)
+                throw error;
+            if (idle.signal.aborted) {
+                log("warn", `AI API timeout after ${cfg.timeoutMs} ms (model=${activeModel})`);
+                return { response: errorResponse(504, `CloudBase did not answer within ${Math.round(cfg.timeoutMs / 1000)} s. Retry, or raise options.timeoutMs.`, { code: "INVOKE_TIMEOUT" }) };
+            }
+            const reason = error instanceof Error ? truncate(error.message, 200) : "unknown network error";
+            log("error", `AI API network failure: ${reason}`);
+            return { response: errorResponse(502, `Could not reach the CloudBase AI API: ${reason}`, { code: "NETWORK_ERROR" }) };
+        }
+    };
     const invokeOnce = async () => {
+        if (direct)
+            return invokeDirect();
         let upstream;
         try {
             upstream = await fetch(invokeUrl(cfg, functionName), {
@@ -1574,6 +1906,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
     const optionEnabled = (key) => input.magpie?.option?.(PROVIDER_ID, key)
         ?? (options[key] ?? magpieOptions?.[key]) === true;
     const imageEnabled = () => optionEnabled(IMAGE_OPTION);
+    const functionMode = () => optionEnabled(FUNCTION_OPTION);
     const listed = (id) => !RESTRICTED_MODELS.has(id) || optionEnabled(RESTRICTED_OPTION);
     const imageListed = () => imageEnabled() && listed(IMAGE_MODEL);
     /** Returns the same object when nothing is hidden: the host compares identity. */
@@ -1596,6 +1929,12 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
         auth: {
             provider: PROVIDER_ID,
             options: [{
+                    key: FUNCTION_OPTION,
+                    label: "通过云函数聊天 / Chat through the cloud function",
+                    description: "Off by default: chat calls the CloudBase AI API directly, with real streaming and no function to deploy. Turn on to send chat through your deployed aiProxy function as in 0.2.x. Image generation always uses the function.",
+                    default: false,
+                    filtersModels: true,
+                }, {
                     key: IMAGE_OPTION,
                     label: "启用 DSH 生图 / Image generation",
                     description: "Generate images through the configured function or the legacy generateImage function. Each generation can incur charges.",
@@ -1620,7 +1959,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                 }, {
                     key: FALLBACK_OPTION,
                     label: "限流时换用同系列模型 / Switch model when rate-limited",
-                    description: "When CloudBase keeps rate-limiting a model, retry the request on another version of the same model: deepseek-v4.1-flash-1017 ⇄ deepseek-v4.1-flash, hy4 ⇄ hy4-flash, hy4-preview → hy4 (hy3 never switches). Each model has its own CloudBase resource pool.",
+                    description: "When CloudBase keeps rate-limiting a model, retry the request on another version of the same model: deepseek-v4.1-flash-1017 ⇄ deepseek-v4.1-flash, hy4 → hy4-flash, hy4-preview → hy4 (hy4-flash and hy3 never switch). Each model has its own CloudBase resource pool.",
                     default: true,
                 }],
             methods: [
@@ -1652,7 +1991,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                         {
                             type: "text",
                             key: "functionName",
-                            message: `云函数名 / Cloud function name (press Enter for "${DEFAULT_FUNCTION_NAME}")`,
+                            message: `云函数名，直连用不到，直接回车 / Cloud function name, unused by direct calls (press Enter for "${DEFAULT_FUNCTION_NAME}")`,
                             validate: (value) => {
                                 const v = typeof value === "string" ? value.trim() : "";
                                 if (v.length === 0)
@@ -1674,7 +2013,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                     log("debug", "gatewayBaseUrl override active (testing only)");
                 }
                 const context = {
-                    cfg, log, imageEnabled,
+                    cfg, log, imageEnabled, functionMode,
                     inlineImageEnabled: () => optionEnabled(INLINE_OPTION),
                     saveImageEnabled: () => optionEnabled(SAVE_OPTION),
                     rateLimitFallbackEnabled: () => input.magpie?.option?.(PROVIDER_ID, FALLBACK_OPTION)
@@ -1700,6 +2039,18 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                 const cfg = resolveAccountConfig(ctx?.auth, options, magpieOptions);
                 if (!cfg)
                     return fallback();
+                if (!functionMode()) {
+                    // The AI API has no model list; offer the catalog with its thinking levels.
+                    const out = {};
+                    for (const id of Object.keys(MODEL_CATALOG)) {
+                        if (!listed(id))
+                            continue;
+                        const entry = withLevels(base[id] ? { ...base[id] } : accountModelEntry(id, base), DIRECT_LEVELS[id] ?? []);
+                        delete entry.disabled;
+                        out[id] = entry;
+                    }
+                    return withImageModel(out, imageListed(), base);
+                }
                 try {
                     const ping = await invokePing(cfg);
                     const pingModels = Array.isArray(ping.models) ? ping.models.filter((m) => typeof m === "string") : [];
@@ -1709,18 +2060,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                     for (const id of pingModels) {
                         if (id === IMAGE_MODEL || !listed(id))
                             continue;
-                        const entry = base[id] ? { ...base[id] } : accountModelEntry(id, base);
-                        const levels = reasoningLevels(ping, id);
-                        if (levels.length) {
-                            if (isPlainObject(entry.capabilities))
-                                entry.capabilities = { ...entry.capabilities, reasoning: true };
-                            else
-                                entry.reasoning = true;
-                            const variants = isPlainObject(entry.variants) ? entry.variants : {};
-                            entry.variants = Object.fromEntries(levels.map(level => [level, {
-                                    ...(isPlainObject(variants[level]) ? variants[level] : {}), reasoningEffort: level,
-                                }]));
-                        }
+                        const entry = withLevels(base[id] ? { ...base[id] } : accountModelEntry(id, base), reasoningLevels(ping, id));
                         // The deployed function's allowlist explicitly accepts this id
                         // (it just said so in the ping), so a static placeholder
                         // `disabled` flag from the config-hook catalog must not survive.
@@ -1766,6 +2106,9 @@ export const _internal = {
     normalizeModel,
     resolveAccountConfig,
     buildInvokeEvent,
+    buildDirectBody,
+    directUrl,
+    mapDirectError,
     trimHistoryImages,
     computeBackoffMs,
     versionBelow,
