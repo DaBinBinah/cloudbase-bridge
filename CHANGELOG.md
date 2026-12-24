@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.26] - 2026-12-24
+
+- Docs only: the READMEs now start with how to turn on plan deduction (套餐抵扣), and estimate what 40,000 resource points buy: about 70M tokens on `hy4-flash` or 12M on `hy4` in typical use.
+
 ## [0.2.25] - 2026-12-24
 
 - Since 10:25 on 2026-12-24 CloudBase refuses plugin calls that would use the growth-plan gift quota (`AI_CHANNEL_NOT_ALLOWED`). Plugin calls now need a resource-point plan with plan deduction (套餐抵扣) turned on for the model, and use plan points. The docs are updated, and the free-token statement from 0.2.24 is removed.

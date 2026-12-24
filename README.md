@@ -16,9 +16,24 @@ You drop one small `aiProxy` cloud function into your own CloudBase environment.
 
 > Community project: not affiliated with Magpie or Tencent Cloud, and not reviewed or curated by Magpie. The cloud function and API Key stay in your own accounts.
 
-⚠️ **Since December 24, 2026, Tencent no longer lets plugin calls use the Mini Program growth plan's 1 billion gift tokens.** To keep using the plugin you need a resource-point plan, with plan deduction (套餐抵扣) turned on for the model under AI → 生文模型 in the CloudBase console; usage then consumes plan points. The personal plan currently covers the Hunyuan models; DeepSeek and image models are hidden by default. See the [official notice](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance).
+### ⚠️ Turn on plan deduction (套餐抵扣) first
 
-⚠️ **2026 年 12 月 24 日起，腾讯云已限制经插件的调用使用 10 亿赠送 Token，** 需改用资源点套餐并在控制台打开模型的「套餐抵扣」。
+Since December 24, 2026, calls through this plugin no longer use the Mini Program growth plan's gift quota. They use your plan's resource points instead (personal plan: **40,000 points a month**). Without the switch, calls fail with 403.
+
+**How:** CloudBase console → AI → 生文模型 → turn on 套餐抵扣 for `hy4-flash` and `hy4`. It takes up to 5 minutes to apply.
+
+![Turning on plan deduction for models in the CloudBase console](https://raw.githubusercontent.com/DaBinBinah/cloudbase-bridge/main/docs/images/plan-deduction.png)
+
+**Roughly how many tokens are 40,000 points?**
+
+| Model | Price (points per 1M tokens) | All input | All output | Typical use (95% input, 5% output) |
+| --- | --- | --- | --- | --- |
+| `hy4-flash` (recommended) | input 500, output 2,000 | 80M | 20M | **about 70M** |
+| `hy4` | input 3,000, output 9,000 | about 13.3M | about 4.4M | **about 12M** |
+
+Based on console prices on 2026-12-24, without cache discounts; `hy4` is at its discounted price. Cloud functions and logs use the same points, so expect somewhat less and check the console. The personal plan currently covers the Hunyuan models; DeepSeek and image models are hidden by default. See the [official notice](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance).
+
+**中文提醒：** 请先在云开发控制台「AI → 生文模型」打开模型的「套餐抵扣」。12 月 24 日起改为消耗每月 4 万资源点，日常使用约合 `hy4-flash` 7000 万 Token，或 `hy4` 1200 万 Token。[中文说明](https://github.com/DaBinBinah/cloudbase-bridge/blob/main/README.zh-CN.md)
 
 ## The short version
 
