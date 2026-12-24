@@ -34,7 +34,7 @@
  * Version & constants (single source of truth; no imports allowed —  *
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
-export const PLUGIN_VERSION = "0.2.24";
+export const PLUGIN_VERSION = "0.2.25";
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
 const PROVIDER_ID = "cloudbase";
@@ -43,6 +43,14 @@ const DEFAULT_FUNCTION_NAME = "aiProxy";
 const IMAGE_MODEL = "hy-image-v3.5-preview";
 const IMAGE_FUNCTION = "generateImage";
 const IMAGE_OPTION = "image_generation";
+/**
+ * Listing only. Since 2026-12-24 CloudBase refuses plugin calls that would use
+ * the growth-plan gift quota; the personal plan cannot turn on plan deduction
+ * for DeepSeek, and no plan covers image generation. Requests that still name
+ * these models are forwarded, so CloudBase's own answer reaches the agent.
+ */
+const RESTRICTED_OPTION = "show_restricted_models";
+const RESTRICTED_MODELS = new Set(["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", IMAGE_MODEL]);
 const INLINE_OPTION = "image_inline_preview";
 const SAVE_OPTION = "image_save_local";
 /** Where generated images are saved (Codex always; other clients only with SAVE_OPTION). */
@@ -373,7 +381,7 @@ function mapGatewayError(status, body, functionName = DEFAULT_FUNCTION_NAME) {
  * ({ error: { code, message } } inside a 200 response).
  */
 function mapFunctionError(err, requestId) {
-    const code = err.code === 429 ? "429" : typeof err.code === "string" ? err.code : "UPSTREAM_ERROR";
+    const code = err.code === 429 || err.code === 403 ? String(err.code) : typeof err.code === "string" ? err.code : "UPSTREAM_ERROR";
     const message = typeof err.message === "string" ? truncate(err.message, 400) : "aiProxy returned an error without a message.";
     const innerRequestId = typeof err.requestId === "string" ? err.requestId : requestId;
     switch (code) {
@@ -387,7 +395,13 @@ function mapFunctionError(err, requestId) {
         case "AI_MODEL_NOT_FOUND":
             return errorResponse(404, message, { code, requestId: innerRequestId });
         case "AI_CHANNEL_NOT_ALLOWED":
-            return errorResponse(403, message, { code, requestId: innerRequestId });
+        case "403":
+            // The SDK reduces the gateway's AI_CHANNEL_NOT_ALLOWED to a bare 403.
+            // Answer 403, not 502, so agents stop resending a refused request.
+            if (err.ok === false) {
+                return errorResponse(403, `CloudBase 拒绝了这次生图（${code}）。自 2026-12-24 起，经插件的调用不能再使用成长计划赠送额度，套餐资源点也不能抵扣生图。 CloudBase refused this image request: plugin calls cannot use the growth-plan gift quota since 2026-12-24, and plan points do not cover image generation. ${message}`, { code, requestId: innerRequestId });
+            }
+            return errorResponse(403, `CloudBase 拒绝了这次模型调用（${code}）。自 2026-12-24 起，经插件的调用不能再使用成长计划赠送额度；请在云开发控制台「AI → 生文模型」打开该模型的「套餐抵扣」（需资源点套餐，会消耗资源点）。 CloudBase refused this model call: since 2026-12-24 plugin calls cannot use the growth-plan gift quota. Turn on plan deduction for the model in the CloudBase console (resource-point plan required; uses points). ${message}`, { code, requestId: innerRequestId });
         case "429":
         case "EXCEED_TOKEN_QUOTA_LIMIT":
         case "EXCEED_QUOTA":
@@ -1560,6 +1574,10 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
     const optionEnabled = (key) => input.magpie?.option?.(PROVIDER_ID, key)
         ?? (options[key] ?? magpieOptions?.[key]) === true;
     const imageEnabled = () => optionEnabled(IMAGE_OPTION);
+    const listed = (id) => !RESTRICTED_MODELS.has(id) || optionEnabled(RESTRICTED_OPTION);
+    const imageListed = () => imageEnabled() && listed(IMAGE_MODEL);
+    /** Returns the same object when nothing is hidden: the host compares identity. */
+    const listedOnly = (models) => Object.keys(models).every(listed) ? models : Object.fromEntries(Object.entries(models).filter(([id]) => listed(id)));
     const hooks = {
         config: async (cfg) => {
             cfg.provider ??= {};
@@ -1569,10 +1587,10 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                 npm: "@ai-sdk/openai-compatible",
                 // loader.baseURL always overrides this; keep a harmless placeholder.
                 api: `https://placeholder${GATEWAY_SUFFIX_CN}/v1`,
-                models: { ...Object.fromEntries(Object.entries(MODEL_CATALOG).map(([id, spec]) => [
+                models: { ...Object.fromEntries(Object.entries(MODEL_CATALOG).filter(([id]) => listed(id)).map(([id, spec]) => [
                         id,
                         { ...modelEntry(spec), ...(spec.verified ? {} : { disabled: true }) },
-                    ])), ...(imageEnabled() ? { [IMAGE_MODEL]: IMAGE_ENTRY } : {}) },
+                    ])), ...(imageListed() ? { [IMAGE_MODEL]: IMAGE_ENTRY } : {}) },
             };
         },
         auth: {
@@ -1581,6 +1599,12 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                     key: IMAGE_OPTION,
                     label: "启用 DSH 生图 / Image generation",
                     description: "Generate images through the configured function or the legacy generateImage function. Each generation can incur charges.",
+                    default: false,
+                    filtersModels: true,
+                }, {
+                    key: RESTRICTED_OPTION,
+                    label: "显示 DeepSeek 和生图模型 / Show DeepSeek and image models",
+                    description: "Hidden by default: since 2026-12-24 CloudBase refuses them on the personal plan (AI_CHANNEL_NOT_ALLOWED). Turn on if your plan can deduct DeepSeek, or your function uses another image provider. Image models also need Image generation on.",
                     default: false,
                     filtersModels: true,
                 }, {
@@ -1672,7 +1696,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
              */
             async models(provider, ctx) {
                 const base = provider.models ?? {};
-                const fallback = () => withImageModel(base, imageEnabled(), base);
+                const fallback = () => withImageModel(listedOnly(base), imageListed(), base);
                 const cfg = resolveAccountConfig(ctx?.auth, options, magpieOptions);
                 if (!cfg)
                     return fallback();
@@ -1683,7 +1707,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                         return fallback();
                     const out = {};
                     for (const id of pingModels) {
-                        if (id === IMAGE_MODEL)
+                        if (id === IMAGE_MODEL || !listed(id))
                             continue;
                         const entry = base[id] ? { ...base[id] } : accountModelEntry(id, base);
                         const levels = reasoningLevels(ping, id);
@@ -1707,7 +1731,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                     if (versionBelow(ping.version, MIN_AIPROXY_VERSION)) {
                         log("warn", `aiProxy ${ping.version} is outdated: replies longer than about 15 s fail with ESOCKETTIMEDOUT. Redeploy aiProxy ${MIN_AIPROXY_VERSION} or later (see docs/deploy-aiproxy.md).`);
                     }
-                    return withImageModel(out, imageEnabled(), base);
+                    return withImageModel(out, imageListed(), base);
                 }
                 catch (error) {
                     const reason = error instanceof Error ? truncate(error.message, 160) : "unknown";

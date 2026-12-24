@@ -4,9 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.2.25] - 2026-12-24
+
+- Since 10:25 on 2026-12-24 CloudBase refuses plugin calls that would use the growth-plan gift quota (`AI_CHANNEL_NOT_ALLOWED`). Plugin calls now need a resource-point plan with plan deduction (套餐抵扣) turned on for the model, and use plan points. The docs are updated, and the free-token statement from 0.2.24 is removed.
+- DeepSeek and image models are hidden by default. On the personal plan only `hy4-flash`, `hy4`, `hy4-preview` and `hy3` answered in testing. New plugin toggle **Show DeepSeek and image models** (`show_restricted_models`, off by default) lists them again.
+- Refused calls are reported as HTTP 403 with the reason and what to do. They used to appear as a vague 502, which agents kept resending. Plugin-only update.
+
 ## [0.2.24] - 2026-12-24
 
-- Docs: 12月24号更新接口后，可正常使用小程序成长计划的10亿免费Token。After the December 24 update, the growth plan's 1 billion free tokens work normally through this plugin. Checked the same day with `deepseek-v4.1-flash-1017`: 200,336 tokens came off the gift quota and no plan resource points were used. No behavior change, and no need to redeploy the cloud function.
+- Docs only. Its billing statement was withdrawn in 0.2.25.
 
 ## [0.2.23] - 2026-12-20
 

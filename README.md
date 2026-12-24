@@ -16,7 +16,9 @@ You drop one small `aiProxy` cloud function into your own CloudBase environment.
 
 > Community project: not affiliated with Magpie or Tencent Cloud, and not reviewed or curated by Magpie. The cloud function and API Key stay in your own accounts.
 
-🎉 **12月24号更新接口后，可正常使用小程序成长计划的10亿免费Token。** After the December 24 update, the Mini Program growth plan's 1 billion free tokens work normally through this plugin.
+⚠️ **Since December 24, 2026, Tencent no longer lets plugin calls use the Mini Program growth plan's 1 billion gift tokens.** To keep using the plugin you need a resource-point plan, with plan deduction (套餐抵扣) turned on for the model under AI → 生文模型 in the CloudBase console; usage then consumes plan points. The personal plan currently covers the Hunyuan models; DeepSeek and image models are hidden by default. See the [official notice](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance).
+
+⚠️ **2026 年 12 月 24 日起，腾讯云已限制经插件的调用使用 10 亿赠送 Token，** 需改用资源点套餐并在控制台打开模型的「套餐抵扣」。
 
 ## The short version
 
@@ -46,8 +48,6 @@ Turning levels on in Magpie means users may choose them; it does not enable ever
 
 DSH **Off** (`none` on the wire) explicitly disables thinking; **High** (`high`) requests it. Some custom DSH profiles also send `none` for **Default**; disable level forwarding in Magpie if you need the upstream default. Image generation receives no reasoning controls.
 
-![Growth-plan gift quota in the CloudBase console: 1B tokens + 100K image generations](docs/images/growth-plan-quota.png)
-
 ## Why a cloud function in the middle?
 
 The plugin does not call the `/v1/ai/*` model endpoints directly. It invokes `aiProxy` in your environment, which calls the model with `@cloudbase/node-sdk`. Using the SDK does not change the original caller's eligibility for gift quota.
@@ -65,13 +65,17 @@ The function returns one complete result; the plugin reshapes it into OpenAI Cha
 | `hy4-flash` | 1M | yes |
 | `hy4` | 1M | yes |
 | `hy4-preview` | 1M | not in the official list; images are forwarded. Marked retired in growth-plan phase 2 (then served as `hy4`); still answered on 2026-12-20 and may stop at any time |
-| `hy3` | 256K | no. Marked retired in growth-plan phase 2; still answered on 2026-12-20 and may stop at any time |
-| `deepseek-v4.1-flash` | 1M | yes |
-| `deepseek-v4.1-flash-1017` | 1M | yes |
+| `hy3` | 256K | no. Per the CloudBase console it goes offline at 00:00 on 2026-12-30; use `hy4-flash` or `hy4` instead |
+| `deepseek-v4.1-flash` | 1M | yes. **Hidden by default**: the personal plan cannot turn on plan deduction |
+| `deepseek-v4.1-flash-1017` | 1M | yes. **Hidden by default**: the personal plan cannot turn on plan deduction |
+
+If your plan can deduct DeepSeek, or your function uses another image provider, turn on **Show DeepSeek and image models** in the plugin options.
 
 Image input follows the [official model list](https://docs.cloudbase.net/ai/available-models) and needs aiProxy 1.3.0 or later. Images go in user messages as OpenAI `image_url` parts (an `http(s)` link or a `data:image/...;base64` URL) and count toward the 6 MiB request size.
 
-Availability and billing depend on the environment. Tested on 2026-12-24 with `deepseek-v4.1-flash-1017`: calls through this plugin were deducted from the growth-plan gift tokens, not from plan resource points. Tencent's [official source restrictions](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance) still limit the gift quota to calls started by a mini program and a few other sources, and enforcement may change at any time, so check the actual charges in the CloudBase console.
+Availability and billing depend on the environment. In testing, calls through this plugin used the growth-plan gift tokens until the morning of 2026-12-24; from 10:25 that day they were refused with `AI_CHANNEL_NOT_ALLOWED`. Tencent's [official source restrictions](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance) limit the gift quota to calls started by a mini program and a few other sources; other calls use plan resource points, so check the actual charges in the CloudBase console.
+
+**Image generation status:** since 2026-12-24 image calls through the plugin cannot use the gift quota, and [plan points do not cover image generation](https://docs.cloudbase.net/ai/ai-inspire-plan), so the default function is refused and the model is hidden. The notes below apply only to functions you have connected to another image provider, with **Show DeepSeek and image models** also on.
 
 **DSH image generation (off by default, plugin 0.2.9+):** Chat-only users, including those on 0.2.4, don't need to change anything.
 
@@ -151,6 +155,7 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 | `timeoutMs` | how long one function invocation may take | 150000 |
 | `maxConcurrency` | chat requests sent to the function at once per environment (image generation has its own lane). Keep 1 for new accounts | 1 |
 | `queueTimeoutMs` | how long a request may wait for a free slot before failing fast with `429 LOCAL_QUEUE_BUSY` instead of spinning; `0` means no limit | 90000 |
+| `show_restricted_models` | list DeepSeek and image models (refused on the personal plan) | false |
 | `rate_limit_fallback` | after two 429s, retry on another version of the same model: `deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`, `hy4` ⇄ `hy4-flash`, `hy4-preview` → `hy4` (`hy3` never switches, and nothing crosses families). It follows the models the function serves, not the ones ticked in Magpie; CloudBase gives each model its own resource pool. Also the **Switch model when rate-limited** toggle in the plugin panel | on |
 | `historyImages` | how many screenshots the agent read back through tools stay in the history; older ones become a one-line note. Images you attach yourself are always kept; `0` keeps them all | 2 |
 | `gatewayBaseUrl` | testing-only gateway URL override | unset |

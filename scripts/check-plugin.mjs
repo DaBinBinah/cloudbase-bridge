@@ -116,7 +116,7 @@ await okAsync("config hook declares the cloudbase provider with the model catalo
   const provider = cfg.provider?.cloudbase;
   assert.ok(provider, "provider.cloudbase missing");
   assert.equal(provider.npm, "@ai-sdk/openai-compatible");
-  for (const id of ["hy3", "hy4-preview", "deepseek-v4.1-flash", "hy4", "deepseek-v4.1-flash-1017"]) {
+  for (const id of ["hy3", "hy4-preview", "hy4", "hy4-flash"]) {
     assert.ok(provider.models[id], `model ${id} missing`);
   }
   assert.ok(!provider.models.hy4.disabled);
@@ -148,8 +148,8 @@ await okAsync("provider.models refines the account model list via ping", async (
   const cfg = {};
   await hooksLive.config(cfg);
   const refined = await hooksLive.provider.models({ models: cfg.provider.cloudbase.models }, { auth });
-  assert.deepEqual(Object.keys(refined).sort(), ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "hy3", "hy4-flash"]);
-  assert.equal(refined["deepseek-v4.1-flash-1017"].disabled, undefined, "ping-allowed model must not stay disabled");
+  assert.deepEqual(Object.keys(refined).sort(), ["hy3", "hy4-flash"]);
+  assert.equal(refined["hy4-flash"].disabled, undefined, "ping-allowed model must not stay disabled");
 });
 
 await okAsync("end-to-end non-streaming request returns chat.completion JSON", async () => {

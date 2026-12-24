@@ -34,6 +34,12 @@ with that name in that environment (from the
 
 ## 2. `AI_CHANNEL_NOT_ALLOWED` (HTTP 403)
 
+**Since 2026-12-24 the usual cause is the caller, not the function.** Calls from
+Magpie do not start from a mini program, so they [cannot use the gift quota](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance).
+With a resource-point plan, turn on 套餐抵扣 for the model under AI → 生文模型 in
+the CloudBase console; usage then consumes plan points. Plugins before 0.2.25
+show this as `The model call failed (403)` with HTTP 502.
+
 **Meaning.** CloudBase refused the AI channel. Growth-plan gift quota is only
 spendable from CloudBase SDK channels; the
 [official notice](https://docs.cloudbase.net/ai/ai-inspire-plan-new-models)

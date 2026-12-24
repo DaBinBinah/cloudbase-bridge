@@ -16,7 +16,7 @@
 
 > 社区项目：不是腾讯或 Magpie 的官方项目。云函数和 API Key 都在你自己的账号里。
 
-🎉 **12月24号更新接口后，可正常使用小程序成长计划的10亿免费Token。**
+⚠️ **2026 年 12 月 24 日起，腾讯云已限制经插件的调用使用小程序成长计划的 10 亿赠送 Token。** 要继续使用，需要资源点套餐，并在云开发控制台「AI → 生文模型」打开对应模型的「套餐抵扣」，用量会消耗套餐资源点。个人版目前可用混元模型；DeepSeek 和生图默认不显示。见[官方公告](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance)。
 
 ## 先别被名词吓到
 
@@ -46,8 +46,6 @@ Cherry Studio 检测时报 `REASONING_UNAVAILABLE`，大多不是 key 错了，�
 
 生图模型不传思考参数。DSH 使用自定义模型时，`Off` 对应的 API 值应为 `none`，`High` 为 `high`。部分 DSH 配置会让 **Default** 和 **Off** 都发 `none`；想使用云端默认值，可在 Magpie 关闭该模型的档位转发。参考：[CloudBase 模型表](https://docs.cloudbase.net/ai/available-models)、[腾讯混元逐型号参数](https://cloud.tencent.com/document/product/1823/131208)、[DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。
 
-![「小程序成长计划」赠送额度：10 亿 Token + 10 万张生图（云开发控制台截图）](docs/images/growth-plan-quota.png)
-
 ## 为什么要经过一个云函数？
 
 插件不直连 `/v1/ai/*` 模型端点，而是调用你环境里的 `aiProxy` 云函数，由函数用 `@cloudbase/node-sdk` 调模型。使用 SDK 不会改变原请求的额度适用范围。
@@ -65,13 +63,17 @@ Agent ─► magpie 网关 ─► 插件 ── POST /v1/functions/aiProxy ─�
 | `hy4-flash` | 1M | 支持 |
 | `hy4` | 1M | 支持 |
 | `hy4-preview` | 1M | 官方列表未注明，图片会照常转发。成长计划二期已标为下线（之后按 `hy4` 提供），2026-12-20 实测仍可调用，随时可能停用 |
-| `hy3` | 256K | 不支持。成长计划二期已标为下线，2026-12-20 实测仍可调用，随时可能停用 |
-| `deepseek-v4.1-flash` | 1M | 支持 |
-| `deepseek-v4.1-flash-1017` | 1M | 支持 |
+| `hy3` | 256K | 不支持。控制台公告：2026-12-30 0 点下线，请改用 `hy4-flash` 或 `hy4` |
+| `deepseek-v4.1-flash` | 1M | 支持。**默认不显示**，个人版无法开启套餐抵扣 |
+| `deepseek-v4.1-flash-1017` | 1M | 支持。**默认不显示**，个人版无法开启套餐抵扣 |
+
+套餐支持 DeepSeek 抵扣，或云函数接了其他生图服务？在插件选项里打开「显示 DeepSeek 和生图模型」。
 
 图片输入以[官方模型列表](https://docs.cloudbase.net/ai/available-models)为准，需要 aiProxy 1.3.0 及以上。图片放在 user 消息里，用 OpenAI 的 `image_url` 格式（`http(s)` 链接或 `data:image/...;base64` 地址），大小计入 6 MiB 的请求上限。
 
-模型和计费以当前环境为准。实测（2026-12-24，`deepseek-v4.1-flash-1017`）：通过本插件调用，扣的是成长计划赠送的 token，没有扣套餐资源点。腾讯的[官方调用来源规则](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance)仍写明只有小程序发起的调用等来源才抵扣赠送额度，平台可能随时调整，请以云开发控制台的实际扣费记录为准。
+模型和计费以当前环境为准。实测：2026-12-24 上午之前，经本插件的调用扣的是赠送 token；当天 10:25 起被平台拒绝（`AI_CHANNEL_NOT_ALLOWED`）。腾讯的[官方调用来源规则](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance)写明只有小程序发起的调用等来源才抵扣赠送额度，其他来源改扣套餐资源点，请以云开发控制台的实际扣费记录为准。
+
+**生图现状：** 2026-12-24 起，经插件生图不能再使用赠送额度，[套餐资源点也不能抵扣生图](https://docs.cloudbase.net/ai/ai-inspire-plan)，所以默认云函数的生图会被拒绝，模型默认不显示。以下说明只适用于自行接入其他生图服务的云函数，并需要同时打开「显示 DeepSeek 和生图模型」。
 
 **DSH 生图（插件 0.2.9 起支持，默认关闭）：** 只用聊天的用户，包括仍在用 0.2.4 的用户，都不用改配置、升级插件或重新部署。
 
@@ -151,6 +153,7 @@ m plugin options cloudbase-bridge '{"gatewayBaseUrl":"http://127.0.0.1:8787"}'
 | `timeoutMs` | 单次调用云函数的最长等待 | 150000 |
 | `maxConcurrency` | 同一环境同时发往云函数的聊天请求数（生图另走一条队列）。新账号建议保持 1 | 1 |
 | `queueTimeoutMs` | 排队等空位的最长时间，超时立即返回 `429 LOCAL_QUEUE_BUSY`，不再一直转圈；`0` 表示不限 | 90000 |
+| `show_restricted_models` | 在模型列表里显示 DeepSeek 和生图模型（个人版会被拒绝） | false |
 | `rate_limit_fallback` | 同一模型连续被限流 2 次后，换用同系列的另一个版本重试：`deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`，`hy4` ⇄ `hy4-flash`，`hy4-preview` → `hy4`（`hy3` 不切换，也不会跨系列）。看的是云函数支持的模型，不看 Magpie 面板里勾选了哪些。腾讯说明各模型资源池相互独立。也可在插件面板里关掉「限流时换用同系列模型」 | 开启 |
 | `historyImages` | 历史里保留几张 agent 工具读回的截图，更早的换成一行文字说明。你自己发的图始终保留；`0` 表示全部保留 | 2 |
 | `gatewayBaseUrl` | 测试用的网关地址覆盖 | 不设置 |

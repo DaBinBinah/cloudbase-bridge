@@ -114,7 +114,7 @@ test("normalizeModel strips provider prefixes only at the boundary", () => {
 /* ---------------- config hook ---------------- */
 
 test("config hook declares provider with catalog; ??= preserves user config", async () => {
-  const { hooks } = await makePlugin();
+  const { hooks } = await makePlugin({ show_restricted_models: true });
 
   const cfg = {};
   await hooks.config(cfg);
@@ -143,7 +143,7 @@ test("config hook declares provider with catalog; ??= preserves user config", as
 });
 
 test("catalog contexts match the documented model table", async () => {
-  const { hooks } = await makePlugin();
+  const { hooks } = await makePlugin({ show_restricted_models: true });
   const cfg = {};
   await hooks.config(cfg);
   const models = cfg.provider.cloudbase.models;
@@ -158,6 +158,35 @@ test("catalog contexts match the documented model table", async () => {
   for (const [id, context] of Object.entries(expected)) {
     assert.equal(models[id].limit.context, context, `catalog context of ${id} must match the README table`);
   }
+});
+
+test("DeepSeek and image models stay hidden by default but are still routed", async () => {
+  const visible = ["hy3", "hy4", "hy4-flash", "hy4-preview"];
+  const hooks = await CloudbaseBridge({}, { image_generation: true });
+  const option = hooks.auth.options.find(o => o.key === "show_restricted_models");
+  assert.equal(option.default, false);
+  assert.equal(option.filtersModels, true);
+  const cfg = {};
+  await hooks.config(cfg);
+  assert.deepEqual(Object.keys(cfg.provider.cloudbase.models).sort(), visible);
+
+  const all = [...visible, "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"];
+  const stored = Object.fromEntries([...all, "hy-image-v3.5-preview"].map(id => [id, { name: id }]));
+  const gw = mockGateway(async (_, init) => Response.json(JSON.parse(init.body).action === "ping"
+    ? { ok: true, models: all } : { error: { code: "403", message: "The model call failed (403)." } }));
+  try {
+    assert.deepEqual(Object.keys(await hooks.provider.models({ models: stored }, { auth: fakeAuth() })).sort(), visible);
+    assert.deepEqual(Object.keys(await hooks.provider.models({ models: stored }, {})).sort(), visible);
+    const before = gw.calls.length;
+    const res = await (await loaderFetch(hooks))(chatBody({ model: "cloudbase/deepseek-v4.1-flash-1017" }));
+    assert.equal(res.status, 403);
+    assert.match((await res.json()).error.message, /套餐抵扣/);
+    assert.equal(gw.calls.length, before + 1, "a refused call is not retried");
+  } finally { gw.restore(); }
+
+  const image = _internal.mapFunctionError({ ok: false, stage: "generate", code: "403", message: "x" });
+  assert.equal(image.status, 403);
+  assert.match((await image.json()).error.message, /不能抵扣生图/);
 });
 
 /* ---------------- loader & auth surface ---------------- */
@@ -641,6 +670,8 @@ test("aiProxy error envelopes map by code", async () => {
     [{ code: "MODEL_NOT_ALLOWED", message: "nope" }, 404],
     [{ code: "AI_MODEL_NOT_SUPPORTED", message: "nope" }, 404],
     [{ code: "AI_CHANNEL_NOT_ALLOWED", message: "nope" }, 403],
+    [{ code: "403", message: "The model call failed (403)." }, 403],
+    [{ code: 403, message: "The model call failed (403)." }, 403],
     [{ code: "EXCEED_TOKEN_QUOTA_LIMIT", message: "nope" }, 429],
     [{ code: "EXCEED_QUOTA", message: "quota exceeded" }, 429],
     [{ code: "EXCEED_CONCURRENT_REQUEST_LIMIT", message: "busy" }, 429],
@@ -1048,7 +1079,7 @@ test("provider.models: a ping-only model is built in the host's model shape", as
 });
 
 test("provider.models refines the list from aiProxy ping; failures keep the static list", async () => {
-  const { hooks } = await makePlugin();
+  const { hooks } = await makePlugin({ show_restricted_models: true });
   const base = {
     hy3: { name: "Hunyuan 3", limit: { context: 262_144, output: 16_384 }, tool_call: false },
     "hy4-preview": { name: "Hunyuan 4 Preview", limit: { context: 1_000_000, output: 16_384 }, tool_call: false },
@@ -1137,7 +1168,7 @@ test("live image toggle updates fallback listings without mutating the startup c
 
 test("image alias is opt-in, survives chat discovery and uses a separate function", async () => {
   let enabled = true;
-  const hooks = await CloudbaseBridge({ magpie: { option: (p,k) => p === "cloudbase" && k === "image_generation" && enabled } });
+  const hooks = await CloudbaseBridge({ magpie: { option: (p,k) => p === "cloudbase" && (k === "show_restricted_models" || (k === "image_generation" && enabled)) } });
   const config = {};
   await hooks.config(config);
   const base = config.provider.cloudbase.models;
