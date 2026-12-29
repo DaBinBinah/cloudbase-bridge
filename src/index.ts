@@ -34,7 +34,7 @@
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
 
-export const PLUGIN_VERSION = "0.4.0" as const;
+export const PLUGIN_VERSION = "0.4.1" as const;
 
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
@@ -1396,6 +1396,150 @@ async function findModels(cfg: AccountConfig): Promise<{ states: Map<string, Pro
 }
 
 /* ------------------------------------------------------------------ *
+ * Resource points left (Magpie's usage card).                        *
+ * ------------------------------------------------------------------ */
+
+const CLOUD_API_HOST = "tcb.tencentcloudapi.com";
+const USAGE_TIMEOUT_MS = 15_000;
+
+interface TempCredential {
+  id: string;
+  secret: string;
+  token: string;
+  expiresAt: number;
+}
+
+/** Temporary credentials by environment and key; memory only. */
+const tempCredentials = new Map<string, TempCredential>();
+
+/**
+ * Usage lives in Tencent Cloud's management API, which takes signed requests
+ * instead of the API Key. CloudBase trades the key for a credential valid for
+ * about 30 minutes; its own CLI and MCP server sign in the same way.
+ */
+async function tempCredential(cfg: AccountConfig): Promise<TempCredential> {
+  const cacheKey = `${cfg.envId}:${cfg.apiKey}`;
+  const cached = tempCredentials.get(cacheKey);
+  if (cached && cached.expiresAt - Date.now() > 300_000) return cached;
+  const res = await fetch(`https://${cfg.envId}.ap-shanghai.tcb-api.tencentcloudapi.com/capi/credential`, {
+    method: "POST",
+    headers: requestHeaders(cfg),
+    body: JSON.stringify({ env: cfg.envId }),
+    signal: AbortSignal.timeout(USAGE_TIMEOUT_MS),
+  });
+  const body: unknown = await res.json().catch(() => undefined);
+  const data = isPlainObject(body) && isPlainObject(body.data) ? body.data : undefined;
+  const [id, secret, token] = [readString(data, "TmpSecretId"), readString(data, "TmpSecretKey"), readString(data, "Token")];
+  if (!id || !secret || !token) {
+    const why = isPlainObject(body) ? body.message ?? body.code : undefined;
+    throw new Error(truncate(String(why ?? `HTTP ${res.status}`), 160));
+  }
+  const credential = { id, secret, token, expiresAt: Number(data!.ExpiredTime) * 1000 || Date.now() + 600_000 };
+  tempCredentials.set(cacheKey, credential);
+  return credential;
+}
+
+/** One read from the management API, signed with TC3-HMAC-SHA256. */
+async function cloudApi(credential: TempCredential, action: string, params: Json): Promise<Json> {
+  // Loaded lazily so the bundle stays import-free.
+  const { createHash, createHmac } = await import("node:crypto");
+  const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+  const hmac = (key: string | Uint8Array, text: string) => createHmac("sha256", key).update(text);
+  const payload = JSON.stringify(params);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
+  const scope = `${date}/tcb/tc3_request`;
+  const request = `POST\n/\n\ncontent-type:application/json\nhost:${CLOUD_API_HOST}\n\ncontent-type;host\n${sha256(payload)}`;
+  const signingKey = hmac(hmac(hmac(`TC3${credential.secret}`, date).digest(), "tcb").digest(), "tc3_request").digest();
+  const signature = hmac(signingKey, `TC3-HMAC-SHA256\n${timestamp}\n${scope}\n${sha256(request)}`).digest("hex");
+  const res = await fetch(`https://${CLOUD_API_HOST}/`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `TC3-HMAC-SHA256 Credential=${credential.id}/${scope}, SignedHeaders=content-type;host, Signature=${signature}`,
+      "x-tc-action": action,
+      "x-tc-version": "2018-06-08",
+      "x-tc-timestamp": String(timestamp),
+      "x-tc-token": credential.token,
+    },
+    body: payload,
+    signal: AbortSignal.timeout(USAGE_TIMEOUT_MS),
+  });
+  const body: unknown = await res.json().catch(() => undefined);
+  const response = isPlainObject(body) && isPlainObject(body.Response) ? body.Response : undefined;
+  if (!response) throw new Error(`${action}: HTTP ${res.status}`);
+  if (isPlainObject(response.Error)) throw new Error(truncate(`${action}: ${response.Error.Code}`, 160));
+  return response;
+}
+
+/** Monthly points of a plan, from its JSON-encoded resource limits. */
+function planPoints(list: Json, packageId: string): number | undefined {
+  const plan = Array.isArray(list.PackageList) ? list.PackageList.find((p) => isPlainObject(p) && p.PackageName === packageId) as Json | undefined : undefined;
+  try {
+    const limit = JSON.parse(String(plan?.ResourceLimit));
+    const points = Number(limit?.Credits?.MaxSize);
+    return points > 0 ? points : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The API gives Beijing time without saying so. */
+function beijingTime(value: string | undefined): string | undefined {
+  return value && /^[1-9]\d{3}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) ? `${value.replace(" ", "T")}+08:00` : undefined;
+}
+
+/** This billing cycle's resource points, in the shape of Magpie's usage card. */
+async function readUsage(cfg: AccountConfig): Promise<Json> {
+  const credential = await tempCredential(cfg);
+  const EnvId = cfg.envId;
+  const [cycle, billing] = await Promise.all([
+    cloudApi(credential, "DescribeEnvAccountCircle", { EnvId }),
+    cloudApi(credential, "DescribeBillingInfo", { EnvId }),
+  ]);
+  const start = readString(cycle, "StartTime");
+  const end = readString(cycle, "EndTime");
+  if (!start || !end) throw new Error("DescribeEnvAccountCircle: no billing cycle");
+  const envs = Array.isArray(billing.EnvBillingInfoList) ? billing.EnvBillingInfoList : [];
+  const plan = envs.find((env) => isPlainObject(env) && env.EnvId === EnvId) as Json | undefined;
+  const packageId = readString(plan, "PackageId");
+  const [usage, packages] = await Promise.all([
+    cloudApi(credential, "DescribeCreditsUsage", { EnvId, StartDate: start.slice(0, 10), EndDate: end.slice(0, 10) }),
+    // Without the plan's total the card still shows what was used.
+    packageId ? cloudApi(credential, "DescribeBaasPackageList", { EnvId, PackageName: packageId }).catch(() => ({})) : {},
+  ]);
+  if (typeof usage.DeductValue !== "number") throw new Error("DescribeCreditsUsage: no usage");
+
+  const points = (value: number) => value.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  const used = usage.DeductValue;
+  const limit = packageId ? planPoints(packages, packageId) : undefined;
+  const fromPack = Number(usage.PackageDeductValue) || 0;
+  const payAsYouGo = Number(usage.ReportValue) || 0;
+  const startsAt = beijingTime(start);
+  const resetsAt = beijingTime(end);
+  return {
+    plan: readString(plan, "PackageName"),
+    until: beijingTime(readString(plan, "ExpireTime")),
+    renew: typeof plan?.IsAutoRenew === "boolean" ? (plan.IsAutoRenew ? "auto" : "off") : undefined,
+    windows: [{
+      name: "资源点",
+      ...(limit ? { amount: used, limit, unit: "credits" } : {}),
+      display: [
+        limit ? `${points(used)} / ${points(limit)}` : `已用 ${points(used)}`,
+        fromPack > 0 ? `资源包 ${points(fromPack)}` : "",
+        payAsYouGo > 0 ? `按量 ${points(payAsYouGo)}` : "",
+      ].filter(Boolean).join(" · "),
+      startsAt,
+      resetsAt,
+      span: startsAt && resetsAt ? Math.round((Date.parse(resetsAt) - Date.parse(startsAt)) / 1000) : undefined,
+      // Requests go on after the plan's points when a pack or pay-as-you-go takes
+      // over, so a full bar must not take the account out of use.
+      aside: plan?.EnableOverrun === true || fromPack > 0 || payAsYouGo > 0,
+    }],
+  };
+}
+
+/* ------------------------------------------------------------------ *
  * Plugin entry.                                                      *
  * ------------------------------------------------------------------ */
 
@@ -1496,6 +1640,21 @@ export const CloudbaseBridge = async (
           baseURL: gatewayBase(cfg),
           fetch: bridgeFetch.bind(context),
         };
+      },
+
+      /** Magpie's own hook: how much of the plan is used. Never affects chat or the sign-in. */
+      async usage(getAuth: () => Promise<AuthData | undefined>) {
+        const cfg = resolveAccountConfig(await getAuth().catch(() => undefined), options, magpieOptions);
+        if (!cfg) return { windows: [] };
+        const unavailable = (error: string) => ({ windows: [], signIn: "kept", error });
+        if (cfg.region === "intl") return unavailable("国际站暂不支持查看额度。Usage is not available for the international region yet.");
+        try {
+          return await readUsage(cfg);
+        } catch (error) {
+          const why = truncate(error instanceof Error ? error.message : "unknown error", 200);
+          log("warn", `usage not read: ${why}`);
+          return unavailable(`暂时读不到资源点用量，不影响聊天。Could not read resource points: ${why}`);
+        }
       },
     },
 

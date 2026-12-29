@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.4.1] - 2026-12-29
+
+- **Magpie now shows your resource points**: used and total for this billing cycle, when they reset, and when the plan ends. It works with the API Key you already saved; no new sign-in is needed. The figures come from Tencent Cloud's billing data and can lag behind by a while. Mainland China environments only for now.
+
 ## [0.4.0] - 2026-12-29
 
 - **Signing in asks only for the API address and the API Key.** Paste the address as the console shows it, or just the environment ID; region and function name are gone. The pair is checked before it is saved, and the error says whether the address or the key is wrong. Existing logins keep working.

@@ -467,3 +467,83 @@ test("hy4 moves to hy4-flash after two 429s, unless switched off or not availabl
   const missing = await run("env-sib-5", {}, { flash: () => fail(403, "AI_MODEL_NOT_SUPPORTED") });
   assert.deepEqual([missing.status, missing.body.error.code], [429, "RATE_LIMITED"], "the original error is reported");
 });
+
+/* ---------------- resource points ---------------- */
+
+/** Tencent Cloud's management API as it answered on 2026-12-29. */
+function billing(overrides = {}) {
+  const answers = {
+    DescribeEnvAccountCircle: { StartTime: "2026-12-20 19:41:40", EndTime: "2027-01-20 23:59:59" },
+    DescribeBillingInfo: { EnvBillingInfoList: [{ EnvId: overrides.env, PackageId: "baas_personal", PackageName: "个人版", IsAutoRenew: true, ExpireTime: "2027-06-20 23:59:59", EnableOverrun: false }] },
+    DescribeCreditsUsage: { DeductValue: 25.44, PackageDeductValue: 0, ReportValue: 0 },
+    DescribeBaasPackageList: { PackageList: [{ PackageName: "baas_personal", ResourceLimit: JSON.stringify({ Credits: { MaxSize: "40000" } }) }] },
+    ...overrides.answers,
+  };
+  return mock((body, calls, init) => {
+    if (calls.at(-1).url.endsWith("/capi/credential")) {
+      return overrides.credential?.() ?? Response.json({ code: 0, data: { TmpSecretId: "tmp-id", TmpSecretKey: "tmp-secret", Token: "tmp-token", ExpiredTime: Date.now() / 1000 + 1800 } });
+    }
+    const Response_ = answers[init.headers["x-tc-action"]];
+    return Response.json({ Response: { RequestId: "q", ...Response_ } });
+  });
+}
+const readUsage = async (auth, options) => (await CloudbaseBridge({}, options)).auth.usage(async () => auth);
+
+test("usage shows this cycle's points against the plan, with signed reads only", async () => {
+  const gw = billing({ env: "env-usage" });
+  try {
+    assert.deepEqual(await readUsage(login("env-usage")), {
+      plan: "个人版", until: "2027-06-20T23:59:59+08:00", renew: "auto",
+      windows: [{
+        name: "资源点", amount: 25.44, limit: 40000, unit: "credits", display: "25.44 / 40,000",
+        startsAt: "2026-12-20T19:41:40+08:00", resetsAt: "2027-01-20T23:59:59+08:00", span: 2_693_899, aside: false,
+      }],
+    });
+    const [exchange, ...reads] = gw.calls;
+    assert.equal(exchange.url, "https://env-usage.ap-shanghai.tcb-api.tencentcloudapi.com/capi/credential");
+    assert.equal(reads.length, 4);
+    for (const { url, headers } of reads) {
+      assert.equal(url, "https://tcb.tencentcloudapi.com/");
+      assert.match(headers["x-tc-action"], /^Describe/);
+      assert.match(headers.authorization, /^TC3-HMAC-SHA256 Credential=tmp-id\/\d{4}-\d\d-\d\d\/tcb\/tc3_request, SignedHeaders=content-type;host, Signature=[0-9a-f]{64}$/);
+      assert.ok(!JSON.stringify(headers).includes(KEY), "the API Key goes to the exchange only");
+    }
+    await readUsage(login("env-usage"));
+    assert.equal(gw.calls.filter(c => c.url.endsWith("/credential")).length, 1, "the credential is reused");
+  } finally { gw.restore(); }
+});
+
+test("usage: packs and pay-as-you-go keep the account in use; a missing total still shows the spend", async () => {
+  const over = billing({ env: "env-pack", answers: { DescribeCreditsUsage: { DeductValue: 40000, PackageDeductValue: 120.5, ReportValue: 3 } } });
+  try {
+    const [w] = (await readUsage(login("env-pack"))).windows;
+    assert.deepEqual([w.display, w.aside], ["40,000 / 40,000 · 资源包 120.5 · 按量 3", true]);
+  } finally { over.restore(); }
+  const noTotal = billing({ env: "env-total", answers: { DescribeBaasPackageList: { Error: { Code: "X" } } } });
+  try {
+    const [w] = (await readUsage(login("env-total"))).windows;
+    assert.deepEqual([w.display, w.limit, w.amount], ["已用 25.44", undefined, undefined]);
+  } finally { noTotal.restore(); }
+});
+
+test("usage that cannot be read says so and keeps the sign-in", async () => {
+  for (const [env, setup, why] of [
+    ["env-u1", { credential: () => Response.json({ code: "INVALID", message: "key deleted" }) }, /key deleted/],
+    ["env-u2", { credential: () => { throw new TypeError("offline"); } }, /offline/],
+    ["env-u3", { answers: { DescribeCreditsUsage: { Error: { Code: "AuthFailure" } } } }, /DescribeCreditsUsage: AuthFailure/],
+  ]) {
+    const gw = billing({ env, ...setup });
+    try {
+      const result = await readUsage(login(env));
+      assert.deepEqual([result.windows, result.signIn], [[], "kept"]);
+      assert.match(result.error, why);
+      assert.ok(!result.error.includes(KEY));
+    } finally { gw.restore(); }
+  }
+  const gw = billing();
+  try {
+    assert.match((await readUsage(login("env-u4", { region: "intl" }))).error, /国际站/);
+    assert.deepEqual(await readUsage(undefined), { windows: [] });
+    assert.equal(gw.calls.length, 0);
+  } finally { gw.restore(); }
+});

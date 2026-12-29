@@ -1,6 +1,6 @@
 {
   "name": "opencode-cloudbase-bridge",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Magpie/OpenCode provider plugin for Tencent CloudBase models: paste the API address and API Key, and the models you turned on appear by themselves (streaming, OpenAI Chat Completions compatible)",
   "type": "module",
   "main": "./dist/plugin.js",

@@ -28,7 +28,7 @@
  * - `dist/` must be committed so the GitHub-topic discovery path can load
  *   the plugin straight from the repository.
  */
-export declare const PLUGIN_VERSION: "0.4.0";
+export declare const PLUGIN_VERSION: "0.4.1";
 /**
  * Text models CloudBase can serve, from
  * https://docs.cloudbase.net/ai/available-models (checked 2026-12-29). Which
@@ -205,6 +205,12 @@ export declare const CloudbaseBridge: (input?: PluginInput, options?: PluginOpti
                 signal?: AbortSignal;
             } | undefined) => Promise<Response>;
         }>;
+        /** Magpie's own hook: how much of the plan is used. Never affects chat or the sign-in. */
+        usage(getAuth: () => Promise<AuthData | undefined>): Promise<Json | {
+            windows: never[];
+            signIn: string;
+            error: string;
+        }>;
     };
     provider: {
         id: string;
@@ -217,7 +223,7 @@ export declare const CloudbaseBridge: (input?: PluginInput, options?: PluginOpti
     };
 }>;
 export declare const _internal: {
-    PLUGIN_VERSION: "0.4.0";
+    PLUGIN_VERSION: "0.4.1";
     MAX_BODY_BYTES: number;
     MODEL_CATALOG: Readonly<Record<string, ModelSpec>>;
     OMITTED_IMAGE_NOTE: string;

@@ -87,7 +87,7 @@ More fixes are in [`docs/troubleshooting.md`](https://github.com/DaBinBinah/clou
 
 - The personal plan ran one request at a time in testing, so parallel agents wait in line;
 - agent loops resend the whole conversation at every step and use points quickly. Compact long conversations;
-- check the remaining points in the CloudBase console;
+- the account card in Magpie shows the resource points used in this billing cycle, when they reset, and when the plan ends. The figures come from Tencent Cloud billing and can lag, so the console has the final word; the international region is not supported yet. To read them, the plugin trades the API Key for a temporary credential of about 30 minutes, uses it only for queries, and never saves it;
 - image input works where the model supports it, up to about 13 MB per request; video and files are not forwarded;
 - tested on a mainland China personal plan with the Hunyuan models. The international region and other vendors' models follow the official documentation and have not been tested.
 
