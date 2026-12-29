@@ -25,7 +25,7 @@ The key was deleted, replaced, or belongs to another environment. Sign in again.
 ## HTTP 429
 
 - `EXCEED_TOKEN_QUOTA_LIMIT`, `EXCEED_QUOTA`: the plan's points are used up. Check the balance in the console.
-- `EXCEED_CONCURRENT_REQUEST_LIMIT` and other limits: the plugin retries four times, or waits as long as CloudBase asks. The personal plan ran one request at a time in testing, so keep `maxConcurrency` at 1, and remember that other programs using the same environment count too.
+- `EXCEED_CONCURRENT_REQUEST_LIMIT` and other limits: the plugin retries four times, or waits as long as CloudBase asks. Three requests at once were not rate-limited on the personal plan in testing; if you see this often, lower `maxConcurrency` to 1, and remember that other programs using the same environment count too.
 - `LOCAL_RATE_LIMIT_COOLDOWN`: CloudBase asked for a pause that has not passed yet; the request was not sent.
 - `LOCAL_QUEUE_BUSY`: the request waited 90 s for earlier ones and was not sent. Change the limit with `queueTimeoutMs`.
 - Large requests are limited more often. Compact the conversation or start a new session when it passes about 100k tokens.

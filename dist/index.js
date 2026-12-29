@@ -32,7 +32,7 @@
  * Version & constants (single source of truth; no imports allowed —  *
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
-export const PLUGIN_VERSION = "0.4.1";
+export const PLUGIN_VERSION = "0.4.2";
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
 const PROVIDER_ID = "cloudbase";
@@ -69,6 +69,7 @@ const RATE_LIMIT_SIBLINGS = { "hy4": "hy4-flash" };
 /** 429s on the requested model before moving to its sibling. */
 const SIBLING_SWITCH_AFTER = 2;
 const FALLBACK_OPTION = "rate_limit_fallback";
+const THINKING_OPTION = "thinking";
 const USER_AGENT = `opencode-cloudbase-bridge/${PLUGIN_VERSION}`;
 const GATEWAY_SUFFIX_CN = ".api.tcloudbasegateway.com";
 const GATEWAY_SUFFIX_INTL = ".api.intl.tcloudbasegateway.com";
@@ -157,10 +158,23 @@ function accountModelEntry(id, base) {
     }
     return entry;
 }
-/** Advertise the thinking levels a client may choose; mutates and returns `entry`. */
-function withLevels(entry, levels) {
+/**
+ * Advertise the thinking levels a client may choose; mutates and returns
+ * `entry`. A model whose thinking is kept off offers none, also when the
+ * host's entry still carries levels from an earlier list.
+ */
+function withLevels(entry, levels, thinking) {
     if (levels.length === 0)
         return entry;
+    if (!thinking && levels.includes("none")) {
+        if (isPlainObject(entry.capabilities))
+            entry.capabilities = { ...entry.capabilities, reasoning: false };
+        else
+            delete entry.reasoning;
+        if (entry.variants !== undefined)
+            entry.variants = {};
+        return entry;
+    }
     if (isPlainObject(entry.capabilities))
         entry.capabilities = { ...entry.capabilities, reasoning: true };
     else
@@ -511,8 +525,14 @@ function directMessage(message) {
         out.tool_call_id = message.tool_call_id;
     return out;
 }
-/** Chat Completions body for the AI API; fields it does not take are dropped. */
-function buildDirectBody(body, model, messages = body.messages) {
+/**
+ * Chat Completions body for the AI API; fields it does not take are dropped.
+ * Unless `thinking` is allowed, a model that can answer without thinking is
+ * told to, whatever level the agent asked for: left alone, hy4 and hy4-flash
+ * spend most of their output on it (measured on 2026-12-29: hy4 14-15 s
+ * instead of about 3 s). `enable_thinking: false` has no effect there.
+ */
+function buildDirectBody(body, model, messages = body.messages, thinking = false) {
     const out = { model, messages: messages.map(directMessage), stream: body.stream === true };
     if (out.stream)
         out.stream_options = { include_usage: true };
@@ -533,7 +553,7 @@ function buildDirectBody(body, model, messages = body.messages) {
     }
     const levels = MODEL_CATALOG[model]?.levels ?? [];
     const mode = isPlainObject(body.thinking) ? body.thinking.type : undefined;
-    const effort = directEffort(levels, mode === "disabled" ? "none" : body.reasoning_effort);
+    const effort = directEffort(levels, mode === "disabled" || (!thinking && levels.includes("none")) ? "none" : body.reasoning_effort);
     if (effort === "none")
         out.thinking = { type: "disabled" };
     else if (effort) {
@@ -826,7 +846,7 @@ function resolveAccountConfig(auth, options, inputMagpieOptions) {
         apiKey,
         ...address,
         timeoutMs: number("timeoutMs", 250, 600_000, DEFAULT_TIMEOUT_MS),
-        maxConcurrency: number("maxConcurrency", 1, 10, 1, "CLOUDBASE_BRIDGE_MAX_CONCURRENCY"),
+        maxConcurrency: number("maxConcurrency", 1, 10, 3, "CLOUDBASE_BRIDGE_MAX_CONCURRENCY"),
         rateLimitMaxRetries: number("rateLimitMaxRetries", 0, 6, DEFAULT_RATE_LIMIT_MAX_RETRIES, "CLOUDBASE_BRIDGE_429_RETRIES"),
         rateLimitBaseDelayMs: number("rateLimitBaseDelayMs", 0, 30_000, DEFAULT_RATE_LIMIT_BASE_DELAY_MS, "CLOUDBASE_BRIDGE_429_BASE_DELAY_MS"),
         queueTimeoutMs: number("queueTimeoutMs", 0, 600_000, DEFAULT_QUEUE_TIMEOUT_MS),
@@ -1052,7 +1072,7 @@ async function bridgeFetch(input, init) {
         return errorResponse(400, `Model ${model} takes text only. Use a model with image input such as hy4-flash, or remove the image from the conversation.`, { code: "IMAGE_INPUT_NOT_SUPPORTED" });
     }
     // Measured before queueing, so an oversized request fails at once.
-    const request = buildDirectBody(body, model, trimmed.messages);
+    const request = buildDirectBody(body, model, trimmed.messages, this.thinkingEnabled());
     let payload = JSON.stringify(request);
     const payloadBytes = new TextEncoder().encode(payload).byteLength;
     if (payloadBytes > MAX_BODY_BYTES) {
@@ -1438,6 +1458,8 @@ function makeLogger(input) {
 export const CloudbaseBridge = async (input = {}, options = {}) => {
     const log = makeLogger(input);
     const magpieOptions = isPlainObject(input?.magpie?.options) ? input.magpie.options : undefined;
+    const thinkingEnabled = () => input.magpie?.option?.(PROVIDER_ID, THINKING_OPTION)
+        ?? (options[THINKING_OPTION] ?? magpieOptions?.[THINKING_OPTION]) === true;
     const hooks = {
         config: async (cfg) => {
             cfg.provider ??= {};
@@ -1458,6 +1480,11 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                     label: "hy4 限流时改用 hy4-flash / Use hy4-flash when hy4 is rate-limited",
                     description: "After CloudBase rate-limits hy4 twice, retry the request on hy4-flash, which has its own resource pool and costs less. hy4-flash never switches to hy4.",
                     default: true,
+                }, {
+                    key: THINKING_OPTION,
+                    label: "允许模型思考（更慢）/ Let models think (slower)",
+                    description: "Off: Hunyuan and DeepSeek answer directly, which is faster and uses fewer resource points. On: the agent's thinking level is used. Refresh the model list after changing it to show or hide the levels.",
+                    default: false,
                 }],
             methods: [
                 {
@@ -1508,6 +1535,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                     log,
                     rateLimitFallbackEnabled: () => input.magpie?.option?.(PROVIDER_ID, FALLBACK_OPTION)
                         ?? (options[FALLBACK_OPTION] ?? magpieOptions?.[FALLBACK_OPTION]) !== false,
+                    thinkingEnabled,
                 };
                 return {
                     baseURL: gatewayBase(cfg),
@@ -1557,7 +1585,7 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                     return fallback(`还没有可用的模型。${TURN_ON_ZH} No model is available yet. ${TURN_ON_EN}`);
                 accountModels.set(directUrl(cfg), new Set(ids));
                 log("info", `${ids.length} model(s) turned on: ${ids.join(", ")}`);
-                return Object.fromEntries(Object.keys(MODEL_CATALOG).filter((id) => ids.includes(id)).map((id) => [id, withLevels(base[id] ? { ...base[id] } : accountModelEntry(id, base), MODEL_CATALOG[id].levels)]));
+                return Object.fromEntries(Object.keys(MODEL_CATALOG).filter((id) => ids.includes(id)).map((id) => [id, withLevels(base[id] ? { ...base[id] } : accountModelEntry(id, base), MODEL_CATALOG[id].levels, thinkingEnabled())]));
             },
         },
     };

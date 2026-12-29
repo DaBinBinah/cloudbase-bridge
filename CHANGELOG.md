@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.4.2] - 2026-12-29
+
+- **Thinking is off by default for Hunyuan and DeepSeek**, whatever level the agent asks for. Before, a request without a level left it to the model, and `hy4` and `hy4-flash` spent most of their output on thinking. In testing the same question took `hy4` about 3 s instead of 14–15 s, and `hy4-flash` about 1.4 s instead of 4 s.
+- New toggle **Let models think** (`thinking`, off by default) brings the thinking levels back. Refresh the model list after changing it.
+- **Up to 3 requests run at once, instead of 1.** The queue was the plugin's own: on the personal plan, three conversations of about 30,000 tokens at once were not rate-limited, on `hy4-flash` or `hy4`. Three short replies on `hy4-flash` finished in 4 s instead of 12 s. Set `maxConcurrency` to 1 for the old behaviour.
+
 ## [0.4.1] - 2026-12-29
 
 - **Magpie now shows your resource points**: used and total for this billing cycle, when they reset, and when the plan ends. It works with the API Key you already saved; no new sign-in is needed. The figures come from Tencent Cloud's billing data and can lag behind by a while. Mainland China environments only for now.

@@ -28,7 +28,7 @@
  * - `dist/` must be committed so the GitHub-topic discovery path can load
  *   the plugin straight from the repository.
  */
-export declare const PLUGIN_VERSION: "0.4.1";
+export declare const PLUGIN_VERSION: "0.4.2";
 /**
  * Text models CloudBase can serve, from
  * https://docs.cloudbase.net/ai/available-models (checked 2026-12-29). Which
@@ -94,6 +94,8 @@ interface PluginOptions {
     region?: Region;
     /** Retry a rate-limited hy4 request on hy4-flash (default true). */
     rate_limit_fallback?: boolean;
+    /** Let models think when they can also answer without it (default false). */
+    thinking?: boolean;
     timeoutMs?: number;
     maxConcurrency?: number;
     rateLimitMaxRetries?: number;
@@ -148,8 +150,14 @@ declare function trimHistoryImages(messages: unknown[], keep: number): {
     messages: unknown[];
     dropped: number;
 };
-/** Chat Completions body for the AI API; fields it does not take are dropped. */
-declare function buildDirectBody(body: ChatCompletionsBody, model: string, messages?: unknown[]): Json;
+/**
+ * Chat Completions body for the AI API; fields it does not take are dropped.
+ * Unless `thinking` is allowed, a model that can answer without thinking is
+ * told to, whatever level the agent asked for: left alone, hy4 and hy4-flash
+ * spend most of their output on it (measured on 2026-12-29: hy4 14-15 s
+ * instead of about 3 s). `enable_thinking: false` has no effect there.
+ */
+declare function buildDirectBody(body: ChatCompletionsBody, model: string, messages?: unknown[], thinking?: boolean): Json;
 declare function resolveAccountConfig(auth: AuthData | undefined | null, options: PluginOptions | undefined, inputMagpieOptions: Json | undefined): AccountConfig | null;
 declare function computeBackoffMs(attempt: number, baseDelayMs: number): number;
 /**
@@ -223,7 +231,7 @@ export declare const CloudbaseBridge: (input?: PluginInput, options?: PluginOpti
     };
 }>;
 export declare const _internal: {
-    PLUGIN_VERSION: "0.4.1";
+    PLUGIN_VERSION: "0.4.2";
     MAX_BODY_BYTES: number;
     MODEL_CATALOG: Readonly<Record<string, ModelSpec>>;
     OMITTED_IMAGE_NOTE: string;

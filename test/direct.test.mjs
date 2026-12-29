@@ -59,7 +59,7 @@ test("direct: one call to the AI API; usage details survive", async () => {
     assert.equal(t.calls[0].headers.authorization, `Bearer ${KEY}`);
     assert.deepEqual(t.calls[0].body, {
       model: "hy4-flash", messages: [{ role: "user", content: "hi" }], stream: false,
-      temperature: 0.5, top_p: 0.9, max_tokens: 100, thinking: { type: "enabled" }, reasoning_effort: "high",
+      temperature: 0.5, top_p: 0.9, max_tokens: 100, thinking: { type: "disabled" },
     });
     assert.ok(!JSON.stringify(t.logs).includes(KEY));
   } finally { t.restore(); }
@@ -83,7 +83,7 @@ test("direct: messages, tools and thinking are translated for the API", () => {
     { role: "tool", content: "ok", tool_call_id: "a" },
   ]);
   assert.deepEqual([body.tools, body.tool_choice, body.thinking, body.stream_options], [tools, "auto", { type: "disabled" }, { include_usage: true }]);
-  const effort = (e, model = "hy4-flash") => { const b = _internal.buildDirectBody({ messages, reasoning_effort: e }, model, messages); return [b.thinking?.type, b.reasoning_effort]; };
+  const effort = (e, model = "hy4-flash") => { const b = _internal.buildDirectBody({ messages, reasoning_effort: e }, model, messages, true); return [b.thinking?.type, b.reasoning_effort]; };
   assert.deepEqual(effort("none"), ["disabled", undefined]);
   assert.deepEqual(effort("minimal"), ["enabled", "low"]);
   assert.deepEqual(effort("medium"), ["enabled", "high"]);
@@ -93,6 +93,18 @@ test("direct: messages, tools and thinking are translated for the API", () => {
   assert.deepEqual(effort("none", "glm-5.4"), [undefined, undefined], "GLM cannot turn thinking off");
   assert.deepEqual(effort("high", "some-new-model"), [undefined, undefined]);
   assert.deepEqual(effort(undefined), [undefined, undefined]);
+});
+
+test("direct: thinking stays off unless allowed, for every model that can skip it", () => {
+  const messages = [{ role: "user", content: "hi" }];
+  const sent = (model, extra = {}) => { const b = _internal.buildDirectBody({ messages, ...extra }, model); return [b.thinking?.type, b.reasoning_effort]; };
+  for (const [model, { levels }] of Object.entries(_internal.MODEL_CATALOG)) {
+    if (!levels.includes("none")) continue;
+    for (const extra of [{}, { reasoning_effort: "high" }, { thinking: { type: "enabled" } }]) assert.deepEqual(sent(model, extra), ["disabled", undefined], model);
+  }
+  assert.deepEqual(sent("glm-5.4", { reasoning_effort: "high" }), ["enabled", "high"], "cannot be turned off, so the level is kept");
+  assert.deepEqual(sent("kimi-k3"), [undefined, undefined]);
+  assert.deepEqual(sent("some-new-model"), [undefined, undefined]);
 });
 
 test("direct: tokens reach the agent before the reply is finished", async () => {
@@ -125,7 +137,7 @@ test("direct: the slot stays taken until the stream ends, is cancelled or goes s
   for (const how of ["end", "cancel", "silent", "abort"]) {
     const up = manual();
     const agent = new AbortController();
-    const t = await setup(i => i === 1 ? up.response : completion(), how === "silent" ? { timeoutMs: 250 } : {});
+    const t = await setup(i => i === 1 ? up.response : completion(), { maxConcurrency: 1, ...(how === "silent" ? { timeoutMs: 250 } : {}) });
     try {
       const first = await t.send({ stream: true }, { signal: agent.signal });
       const second = t.send({});

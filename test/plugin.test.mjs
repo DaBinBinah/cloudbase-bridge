@@ -139,6 +139,8 @@ test("logins saved by older versions, and plugin options, still resolve", () => 
   assert.equal(_internal.resolveAccountConfig({ metadata: { envId: "env-a" } }), null);
   const cfg = _internal.resolveAccountConfig(login("env-a"), { timeoutMs: 5, maxConcurrency: 3, historyImages: 0 });
   assert.deepEqual([cfg.timeoutMs, cfg.maxConcurrency, cfg.historyImages, cfg.rateLimitMaxRetries], [150_000, 3, 0, 4]);
+  const slots = maxConcurrency => _internal.resolveAccountConfig(login("env-a"), { maxConcurrency }).maxConcurrency;
+  assert.deepEqual([undefined, 1, 2, 11].map(slots), [3, 1, 2, 3], "3 by default, 1 to 10 allowed");
 });
 
 test("loader gives nothing when not signed in", async () => {
@@ -176,7 +178,7 @@ test("the model list is exactly what is turned on, in the host's shape", async (
     const models = await provider.models({ models: base }, { auth: login("env-list") });
     assert.deepEqual(Object.keys(models), ["hy4", "glm-5.3", "kimi-k2.8-preview"]);
     assert.equal(models[FELL_BACK], undefined);
-    assert.deepEqual(Object.keys(models.hy4.variants), ["none", "low", "high"]);
+    assert.deepEqual([models.hy4.variants, models.hy4.capabilities.reasoning], [{}, false], "thinking is off, so no levels are offered");
     const glm = models["glm-5.3"];
     assert.deepEqual([glm.id, glm.name, glm.api.id, glm.capabilities.input.image, glm.capabilities.reasoning], ["glm-5.3", "GLM-5.3", "glm-5.3", false, true]);
     assert.deepEqual([glm.cost, glm.options, glm.headers], [{ input: 0, output: 0, cache: { read: 0, write: 0 } }, {}, {}]);
@@ -185,6 +187,29 @@ test("the model list is exactly what is turned on, in the host's shape", async (
     assert.equal(gw.calls.length, Object.keys(_internal.MODEL_CATALOG).length, "one check per model");
     assert.ok(gw.calls.every(c => c.body.messages.length === 0));
   } finally { gw.restore(); }
+});
+
+test("the thinking switch reaches requests and the model list", async () => {
+  const run = async (options, input) => {
+    const auth = login("env-think");
+    const list = environment(["hy4"]);
+    let models;
+    const stale = { ...hostModel("hy4"), variants: { high: { reasoningEffort: "high" } } };
+    try { models = await (await CloudbaseBridge(input, options)).provider.models({ models: { hy4: stale } }, { auth }); } finally { list.restore(); }
+    const send = await sender(auth, options, input);
+    const gw = mock(() => reply());
+    try {
+      await send(chat({ model: "hy4", reasoning_effort: "low" }));
+      return [gw.calls[0].body.thinking.type, Object.keys(models.hy4.variants)];
+    } finally { gw.restore(); }
+  };
+  const off = ["disabled", []];
+  const on = ["enabled", ["none", "low", "high"]];
+  const panel = value => ({ magpie: { option: (_provider, key) => key === "thinking" ? value : undefined } });
+  assert.deepEqual(await run(), off);
+  assert.deepEqual(await run({ thinking: true }), on);
+  assert.deepEqual(await run({}, panel(true)), on);
+  assert.deepEqual(await run({ thinking: true }, panel(false)), off, "the panel switch wins");
 });
 
 test("a list that cannot be read keeps the host's one and says why", async () => {
@@ -344,8 +369,7 @@ test("neither logs nor errors contain the API Key or message content", async () 
 
 /* ---------------- queue and rate limits ---------------- */
 
-test("requests of one environment run one at a time by default", async () => {
-  const send = await sender(login("env-serial"));
+test("one environment runs three requests at once by default, or as many as set", async () => {
   let inFlight = 0, peak = 0;
   const gw = mock(async () => {
     peak = Math.max(peak, ++inFlight);
@@ -354,13 +378,17 @@ test("requests of one environment run one at a time by default", async () => {
     return reply();
   });
   try {
-    assert.deepEqual((await Promise.all([send(), send(), send()])).map(r => r.status), [200, 200, 200]);
-    assert.equal(peak, 1);
+    for (const [env, options, expected] of [["env-default", {}, 3], ["env-serial", { maxConcurrency: 1 }, 1]]) {
+      const send = await sender(login(env), options);
+      peak = 0;
+      assert.deepEqual((await Promise.all(Array.from({ length: 5 }, () => send()))).map(r => r.status), [200, 200, 200, 200, 200]);
+      assert.equal(peak, expected, env);
+    }
   } finally { gw.restore(); }
 });
 
 test("requests that wait too long for a slot fail fast and are never sent", async () => {
-  const send = await sender(login("env-queue"), { queueTimeoutMs: 50 });
+  const send = await sender(login("env-queue"), { queueTimeoutMs: 50, maxConcurrency: 1 });
   const gw = mock(async () => { await new Promise(r => setTimeout(r, 200)); return reply(); });
   try {
     const slow = send();
@@ -411,8 +439,8 @@ test("a long Retry-After is passed on and shared by later requests, per environm
   Date.now = () => now;
   const gw = mock((_body, calls) => calls.length === 1 ? fail(429, "EXCEED_CONCURRENT_REQUEST_LIMIT", { "Retry-After": "60", "X-Private": "1" }, "upstream-id") : reply());
   try {
-    const send = await sender(login("env-cool"));
-    const again = await sender(login("env-cool"));
+    const send = await sender(login("env-cool"), { maxConcurrency: 1 });
+    const again = await sender(login("env-cool"), { maxConcurrency: 1 });
     const other = await sender(login("env-cool-other"));
     const [first, second] = await Promise.all([send(), again()]);
     assert.deepEqual([first.status, first.headers.get("retry-after"), first.headers.get("x-private")], [429, "60", null]);

@@ -8,6 +8,8 @@
 </p>
 <p align="center">👋 作者 <b>DaBin</b>，欢迎在 X（推特）关注我，第一时间获取插件更新，也欢迎交流和反馈！</p>
 
+<p align="center">⭐ 觉得好用，请到 <a href="https://github.com/DaBinBinah/cloudbase-bridge"><b>GitHub 点个 Star</b></a>（页面右上角的五角星），这是对我最大的支持！</p>
+
 <p align="center">[English](README.md) | [简体中文](README.zh-CN.md) · **GitHub**：[DaBinBinah/cloudbase-bridge](https://github.com/DaBinBinah/cloudbase-bridge)</p>
 
 一句话：把腾讯云开发 CloudBase 的模型接进 [Magpie](https://usemagpie.ai)。
@@ -60,7 +62,7 @@ magpie plugin login cloudbase
 
 插件查询时，会给每个模型发一个不带内容的请求，云开发只检查开关就返回，不会生成内容。
 
-思考档位（可选）按官方文档提供，例如 `hy4-flash`、`hy4` 可选不思考、低、高。不选时，模型按自己的默认方式回答。
+**默认关闭思考**，混元和 DeepSeek 会直接回答。实测同一道题，`hy4` 从 14～15 秒降到约 3 秒，`hy4-flash` 从约 4 秒降到约 1.4 秒，输出 Token 也少很多。遇到难题想让它思考，可在插件面板打开「允许模型思考」，再刷新模型列表，就能选思考档位。GLM、`kimi-k3` 和 Step 不支持关闭思考；其余模型插件不发思考设置。
 
 **4 万资源点大约能用多少 Token？**
 
@@ -85,7 +87,7 @@ magpie plugin login cloudbase
 
 ## 需要知道的
 
-- 实测个人版同一时间只能跑 1 个请求，多个 agent 同时用会排队；
+- 最多同时跑 3 个请求，再多就排队。个人版实测同时 3 个（每个约 3 万 Token 的对话）没有被限流；
 - agent 每走一步都会重发整段对话，很耗资源点。对话太长时请压缩上下文；
 - Magpie 的账号卡片会显示本期资源点用量、重置时间和套餐到期日。数据来自腾讯云账单，会有延迟，以控制台为准；国际站暂不支持。读取时，插件用 API Key 向云开发换一个约 30 分钟的临时凭证，只查询、不保存；
 - 支持图片输入（模型支持的话），整个请求最大约 13 MB；不支持视频和文件；
@@ -98,7 +100,8 @@ magpie plugin login cloudbase
 | 选项 | 作用 | 默认 |
 | --- | --- | --- |
 | `rate_limit_fallback` | `hy4` 连续被限流 2 次后，改用更便宜的 `hy4-flash` 重试；反过来不会切。插件面板里也有这个开关 | 开启 |
-| `maxConcurrency` | 同时进行的请求数。个人版请保持 1 | 1 |
+| `thinking` | 允许混元和 DeepSeek 先思考再回答，更慢、更耗资源点。插件面板里也有这个开关 | 关闭 |
+| `maxConcurrency` | 同时进行的请求数，可填 1～10。经常被限流就调小 | 3 |
 | `timeoutMs` | 多久没收到新内容算超时。一直在输出的长回复不会被掐断 | 150000 |
 | `queueTimeoutMs` | 排队最久等多长时间，`0` 表示不限 | 90000 |
 | `historyImages` | 历史里保留几张 agent 自己截的图，你发的图始终保留；`0` 表示全部保留 | 2 |
