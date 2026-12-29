@@ -97,8 +97,7 @@ Release steps:
 1. Commit source and built `dist/` changes.
 2. Push `main` and the release tag.
 3. Publish to npm with `npm publish`.
-4. Create or update the GitHub release assets, especially
-   `aiProxy-unified-with-deps.zip` when the cloud function changes.
+4. Create the GitHub release.
 5. Verify:
    - `npm view opencode-cloudbase-bridge version`
    - the `magpie-plugin` GitHub topic search above

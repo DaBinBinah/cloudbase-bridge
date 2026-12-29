@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [SemVer](https://semver.org/).
 
+## [0.4.0] - 2026-12-29
+
+- **Signing in asks only for the API address and the API Key.** Paste the address as the console shows it, or just the environment ID; region and function name are gone. The pair is checked before it is saved, and the error says whether the address or the key is wrong. Existing logins keep working.
+- **The model list is your own.** The plugin asks CloudBase which models have plan deduction turned on and shows those. DeepSeek, GLM, Kimi, MiniMax, MiMo and Step models from the official list now appear once you turn them on; before, only Hunyuan and two DeepSeek versions could be used. The check sends a request without content and generates nothing.
+- **Removed: the cloud-function route and image generation**, with their five plugin options. Since 2026-12-24 image calls are refused, and chat has not needed the function since 0.3.0. If you generate images through your own function, stay on 0.3.0.
+- `hy3` (offline on 2026-12-30), `hy4-preview` (replaced by `hy4`), `deepseek-v4.1-flash` and `deepseek-v4.1-flash-1017` (refuse API calls) are no longer listed.
+- Model ids the plugin does not know are passed on to CloudBase instead of being refused locally.
+
 ## [0.3.0] - 2026-12-24
 
 - **Chat no longer needs a cloud function.** The plugin calls the CloudBase AI API directly with the environment ID and API Key you already saved. Since plugin calls are now paid with plan points either way, the `aiProxy` step only added cost and delay. Existing users update the plugin and refresh models; no new sign-in is needed.

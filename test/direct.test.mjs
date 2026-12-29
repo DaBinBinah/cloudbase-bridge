@@ -1,4 +1,4 @@
-/** Default mode: chat goes straight to the CloudBase AI API. */
+/** Chat requests against a mock of the CloudBase AI API. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { CloudbaseBridge, _internal } from "../dist/index.js";
@@ -18,7 +18,7 @@ async function setup(handler, options = {}) {
   };
   const logs = [];
   const hooks = await CloudbaseBridge({ client: { app: { log: async e => { logs.push(e); } } } }, { rateLimitBaseDelayMs: 1, ...options });
-  const auth = { type: "api", key: KEY, metadata: { envId, region: "cn", functionName: "aiProxy" } };
+  const auth = { type: "api", key: KEY, metadata: { envId, region: "cn" } };
   const { fetch: bridge } = await hooks.auth.loader(async () => auth);
   const send = (body, init = {}) => bridge("https://placeholder/v1/chat/completions", {
     method: "POST", ...init,
@@ -45,7 +45,7 @@ function manual() {
 }
 const tick = (ms = 5) => new Promise(r => setTimeout(r, ms));
 
-test("direct: one call to the AI API, no function, no ping; usage details survive", async () => {
+test("direct: one call to the AI API; usage details survive", async () => {
   const t = await setup(() => completion());
   try {
     const res = await t.send({ reasoning_effort: "high", temperature: 0.5, top_p: 0.9, max_completion_tokens: 100 });
@@ -88,7 +88,10 @@ test("direct: messages, tools and thinking are translated for the API", () => {
   assert.deepEqual(effort("minimal"), ["enabled", "low"]);
   assert.deepEqual(effort("medium"), ["enabled", "high"]);
   assert.deepEqual(effort("max"), ["enabled", "high"]);
-  assert.deepEqual(effort("max", "deepseek-v4.1-flash"), ["enabled", "max"]);
+  assert.deepEqual(effort("max", "deepseek-v4.1-flash-1214"), ["enabled", "max"]);
+  assert.deepEqual(effort("medium", "step-5"), ["enabled", "medium"]);
+  assert.deepEqual(effort("none", "glm-5.4"), [undefined, undefined], "GLM cannot turn thinking off");
+  assert.deepEqual(effort("high", "some-new-model"), [undefined, undefined]);
   assert.deepEqual(effort(undefined), [undefined, undefined]);
 });
 
@@ -148,7 +151,9 @@ test("direct: errors keep the right status and a useful message", async () => {
   for (const [reply, status, pattern] of [
     [() => failure(403, "AI_CHANNEL_NOT_ALLOWED"), 403, /套餐抵扣/],
     [() => failure(403, "AI_MODEL_NOT_SUPPORTED"), 404, /生文模型/],
-    [() => failure(401, "INVALID_CREDENTIALS"), 401, /API key/],
+    [() => failure(404, "INVALID_ENV"), 404, /API 地址/],
+    [() => failure(403, "PERMISSION_DENIED"), 401, /API Key/],
+    [() => failure(401, "INVALID_CREDENTIALS"), 401, /API Key/],
     [() => failure(400, "AI_MODEL_PARAM_INVALID", "bad tool"), 400, /bad tool/],
     [() => failure(503, "BUSY"), 502, /BUSY/],
     [() => failure(403, "EXCEED_TOKEN_QUOTA_LIMIT"), 429, /resource points/],
@@ -191,32 +196,9 @@ test("direct: images are refused locally for text-only models; big bodies fail f
   const t = await setup(() => completion());
   const image = data => [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${data}` } }] }];
   try {
-    assert.equal((await t.send({ model: "hy3", messages: image("AA==") })).status, 400);
+    assert.equal((await t.send({ model: "glm-5.3", messages: image("AA==") })).status, 400);
     assert.equal((await t.send({ messages: image("A".repeat(14 * 1024 * 1024)) })).status, 413);
     assert.equal(t.calls.length, 0);
     assert.equal((await t.send({ messages: image("A".repeat(8 * 1024 * 1024)) })).status, 200);
-  } finally { t.restore(); }
-});
-
-test("direct: the model list needs no network and offers thinking levels", async () => {
-  const t = await setup(() => { throw new Error("no request expected"); });
-  try {
-    const cfg = {};
-    await t.hooks.config(cfg);
-    const models = await t.hooks.provider.models({ models: cfg.provider.cloudbase.models }, { auth: t.auth });
-    assert.deepEqual(Object.keys(models).sort(), ["hy3", "hy4", "hy4-flash", "hy4-preview"]);
-    assert.deepEqual(Object.keys(models["hy4-flash"].variants), ["none", "low", "high"]);
-    assert.equal(cfg.provider.cloudbase.models["hy4-flash"].variants, undefined, "input is not mutated");
-    assert.equal(t.calls.length, 0);
-    const option = t.hooks.auth.options.find(o => o.key === "use_cloud_function");
-    assert.equal(option.default, false);
-  } finally { t.restore(); }
-});
-
-test("direct: use_cloud_function restores the function route", async () => {
-  const t = await setup(() => completion(), { use_cloud_function: true });
-  try {
-    assert.equal((await t.send({})).status, 200);
-    assert.match(t.calls[0].url, /\/v1\/functions\/aiProxy$/);
   } finally { t.restore(); }
 });

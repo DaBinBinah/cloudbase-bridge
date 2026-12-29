@@ -1,195 +1,48 @@
 # Troubleshooting
 
-Every error below is what the agent actually sees (an OpenAI-style
-`{ error: { message, type, code, requestId } }` payload). The plugin maps
-CloudBase gateway/function errors to HTTP statuses following the Magpie
-plugin conventions: **401 only for genuinely bad credentials** (it marks the
-account for re-login), **403/404 for model/channel problems** (treated as
-model rejections, no account marking), **429 for quota/concurrency**, 502/504
-for failures. Error messages never contain your API Key, conversation
-content, or full headers; `requestId` is preserved for support tickets.
+Errors come back as OpenAI-style `{ error: { message, type, code, requestId } }`. They never contain your API Key or conversation; keep the `requestId` for a support ticket.
 
-> **Plugin 0.3.0 and later call the CloudBase AI API directly.** Advice below about deploying, renaming or updating `aiProxy` (sections 1, 7 and 8, and parts of the others) applies only when **Chat through the cloud function** is on, or to image generation.
+This page covers plugin 0.4.0 and later. For the cloud-function route of older versions, see [the 0.3.0 page](https://github.com/DaBinBinah/cloudbase-bridge/blob/v0.3.0/docs/troubleshooting.md).
 
-Since aiProxy 1.2.0, failures from the SDK or the model keep their `code`
-but carry a generic message. The original message is in the function log
-(CloudBase console → 云函数 → aiProxy → 日志), under
-`[aiProxy] model call failed` with the same `requestId`.
+## Sign-in fails
 
----
+| Message | What to do |
+| --- | --- |
+| API 地址里的环境不存在 (the environment does not exist) | Copy the address from the CloudBase console again. It looks like `https://YOUR-ENV-ID.api.tcloudbasegateway.com/v1/ai/cloudbase` |
+| API Key 不对 (the key is wrong) | Create a **server-side** key under [Environment settings → API Key](https://tcb.cloud.tencent.com/dev?#/identity/token-management), in the same environment as the address |
+| 连不上云开发 (could not reach CloudBase) | Check your network and the proxy Magpie uses |
 
-## 1. `FUNCTIONS_NOT_FOUND` (HTTP 404)
+## A model is missing, or answers `AI_CHANNEL_NOT_ALLOWED` / `AI_MODEL_NOT_SUPPORTED`
 
-**Meaning.** The CloudBase function-invocation endpoint found no function
-with that name in that environment (from the
-[functions OpenAPI](https://docs.cloudbase.net/openapi/functions.v1.openapi.yaml):
-“未找到指定函数”). `FUNCTIONS_QUALIFIER_NOT_FOUND` maps the same way.
+Plan deduction (套餐抵扣) is off for it. In the console, open AI → 生文模型, turn it on, wait up to 5 minutes, then refresh models in Magpie. If the switch cannot be turned on, your plan does not cover that model.
 
-**Fix.**
-- Deploy aiProxy first: [`cloudfunctions/aiProxy/README.md`](../cloudfunctions/aiProxy/README.md).
-- Check the environment ID you entered at `magpie plugin login cloudbase`
-  matches the environment the function lives in — the plugin and the
-  function **must be in the same environment**.
-- Check the function name (default `aiProxy`); re-login to change it, or set
-  the `functionName` plugin option.
-- Verify remotely: `tcb fn list` and `tcb fn invoke aiProxy --params '{"action":"ping"}'`.
+Since 2026-12-24, calls from Magpie [cannot use the growth-plan gift quota](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance); they use plan resource points.
 
-## 2. `AI_CHANNEL_NOT_ALLOWED` (HTTP 403)
+## HTTP 401 while chatting
 
-**Meaning.** CloudBase will not bill this call to the model. Since 2026-12-24,
-calls from Magpie [cannot use the growth-plan gift quota](https://docs.cloudbase.net/ai/ai-inspire-plan-usage-governance),
-with or without a cloud function; they need plan resource points. Plugins
-before 0.2.25 show this as `The model call failed (403)` with HTTP 502.
+The key was deleted, replaced, or belongs to another environment. Sign in again. If a key may have leaked, replace it in the console first.
 
-**Fix.**
-- In the CloudBase console, open AI → 生文模型 and turn on 套餐抵扣 (plan
-  deduction) for the model. It takes up to 5 minutes to apply.
-- If the switch cannot be turned on, your plan does not cover that model. The
-  personal plan covers Hunyuan models but not DeepSeek; use `hy4-flash`.
+## HTTP 429
 
-## 3. `AI_MODEL_NOT_SUPPORTED` / `MODEL_NOT_ALLOWED` (HTTP 404)
+- `EXCEED_TOKEN_QUOTA_LIMIT`, `EXCEED_QUOTA`: the plan's points are used up. Check the balance in the console.
+- `EXCEED_CONCURRENT_REQUEST_LIMIT` and other limits: the plugin retries four times, or waits as long as CloudBase asks. The personal plan ran one request at a time in testing, so keep `maxConcurrency` at 1, and remember that other programs using the same environment count too.
+- `LOCAL_RATE_LIMIT_COOLDOWN`: CloudBase asked for a pause that has not passed yet; the request was not sent.
+- `LOCAL_QUEUE_BUSY`: the request waited 90 s for earlier ones and was not sent. Change the limit with `queueTimeoutMs`.
+- Large requests are limited more often. Compact the conversation or start a new session when it passes about 100k tokens.
 
-**Meaning.** The requested model is not callable in this environment. Three
-possible layers:
-1. The **plugin's static catalog** rejected it (message says
-   “not in the CloudBase Bridge catalog” — typo or truly unknown id);
-2. **aiProxy's allowlist** rejected it (message mentions
-   `AI_PROXY_ALLOWED_MODELS`);
-3. **CloudBase itself** rejected it (upstream code `AI_MODEL_NOT_SUPPORTED`
-   / `AI_MODEL_DISABLED` / `AI_MODEL_NOT_FOUND` — e.g. the disabled
-   placeholder `hy4`, or a model your environment does not support, which
-   can also happen for `deepseek-v4.1-flash-1017` in environments that
-   don't have it).
+## Timeouts and broken replies
 
-**Fix.**
-- Use `hy4-flash` or `hy4`. `hy3` goes offline at 00:00 on 2026-12-30, and
-  `hy4-preview` may stop at any time.
-- In cloud-function mode, if you enabled an extra model, add it to
-  the function env var `AI_PROXY_ALLOWED_MODELS` (comma-separated) and
-  enable it in your Magpie/OpenCode provider config.
-- `m provider test cloudbase <model>` is the quickest way to isolate one model.
+- `INVOKE_TIMEOUT` (504): nothing arrived for 150 s. Retry, or raise `timeoutMs`. A long reply that keeps arriving is never cut off.
+- `NETWORK_ERROR` (502): the connection failed. Check the network and proxy.
 
-## 4. Authentication failures (HTTP 401: `PERMISSION_DENIED`, `ACTION_FORBIDDEN`)
+## `PAYLOAD_TOO_LARGE` (413)
 
-**Meaning.** The gateway rejected the identity — usually an invalid/expired/
-wrong-type API Key (`PERMISSION_DENIED`), or an intercepted call
-(`ACTION_FORBIDDEN`). A 401 marks the Magpie account as needing re-login.
+A request can be about 13 MB, images included. Start a new session or continue from an earlier message; a session already over the limit cannot compact itself.
 
-**Fix.**
-- Make sure you created a **server-side API Key** (not a publishable key):
-  [console → Environment settings → API Key](https://tcb.cloud.tencent.com/dev?#/identity/token-management).
-  Server API Keys carry administrator permissions, which is what the
-  function-invocation endpoint requires.
-- Re-login: `magpie plugin logout cloudbase && magpie plugin login cloudbase`.
-- If the key is correct but you still see `EXCEED_AUTHORITY` (HTTP 403), that
-  is the **cloud function security rule** rejecting the caller — review the
-  aiProxy function security rules in the console (云函数 → aiProxy → 安全规则).
-- The key is high-privilege; if you suspect leakage, rotate it in the console
-  and re-login.
-
-## 5. Timeouts
-
-**Which timeout fired?**
-- A Magpie `502` saying the **whole output was spent on reasoning** is not a
-  timeout. From `aiProxy` 1.3.2, a DeepSeek `length` reply with only reasoning
-  (no answer or tool calls) gets one more attempt with thinking disabled.
-  This is a second billable model call with the original per-call token cap;
-  usage on success includes both. Set `AI_PROXY_REASONING_RECOVERY=off` to
-  require the original reasoning mode or a strict single-call budget.
-- `ESOCKETTIMEDOUT` (HTTP 502) at roughly 15 s in `aiProxy` logs — older
-  chat functions use the Node SDK's default socket timeout. Redeploy the
-  matching chat-only or unified `aiProxy` with version 1.3.1 or later;
-  confirm with `{"action":"ping"}`. Chat now waits up to 90 s for upstream
-  socket activity. Increasing the function timeout alone or updating the
-  Magpie plugin does not change the SDK in an already deployed function.
-- Error code `INVOKE_TIMEOUT` (HTTP 504) — the **plugin** gave up waiting for
-  the gateway (default 150 s). Raise the option `timeoutMs` — but first fix
-  the function timeout, which is usually the real bottleneck.
-- `FUNCTIONS_TIME_LIMIT_EXCEEDED` (HTTP 504) — **CloudBase killed the
-  function**. The default function timeout (20 s, and as low as 3 s for some functions created in the console) is far too short for AI
-  text generation; set it to **120 s** (console or
-  `cloudbaserc.json` → `"timeout": 120` → `tcb fn config update aiProxy`).
-- Agent-side aborts (user pressed escape) simply cancel the request — no
-  error payload, nothing to fix.
-
-**Direct calls (0.3.0 and later)** stream, so a long reply is not cut off while
-data keeps arriving; `timeoutMs` only limits how long nothing arrives. In
-cloud-function mode the whole reply must finish inside one invocation, so very
-long outputs can still hit the 120 s ceiling.
-
-## 6. Quota / concurrency (HTTP 429)
-
-**Meaning.**
-- `EXCEED_TOKEN_QUOTA_LIMIT` — the AI quota is exhausted (gift pack used up
-  or expired — the growth-plan grant lasts 6 months — or you're now billing
-  an empty Token Credits pack).
-- `EXCEED_CONCURRENT_REQUEST_LIMIT` — too many simultaneous requests. This is not a token balance or timeout error.
-- If `aiProxy` reports only `The model call failed (429)`, the SDK hasn't identified the limit. Plugin 0.2.12 can misreport this as HTTP 502. In CloudBase logs, find the model trace for the failed invocation time and model, then match its **model requestId** to the `accesslog` entry to read `code`. The function request ID is separate.
-
-**Fix.**
-- For a confirmed quota error, check the billed plan and its balance. A bare 429 is not evidence that you need to buy tokens.
-- From plugin 0.2.22, a request rate-limited twice moves to another version of the same model (`deepseek-v4.1-flash-1017` ⇄ `deepseek-v4.1-flash`; from 0.2.23 also `hy4` → `hy4-flash` and `hy4-preview` → `hy4`): CloudBase gives each model its own resource pool and [suggests switching models](https://docs.cloudbase.net/ai/ai-inspire-plan) when one is full. The log says `retrying on sibling model`. Turn it off with the plugin option **Switch model when rate-limited** (`rate_limit_fallback: false`).
-- Bigger requests are rate-limited more often (in one long DSH session: about 37 % of attempts under 500 KB, 64 % above 800 KB). Compact the conversation or start a new session when it passes about 100k tokens.
-- For a concurrency error (the personal plan ran one request at a time in testing), set the CloudBase account's concurrency to **1** in Magpie so requests wait their turn. If multiple gateways or clients use the same environment, their in-flight calls still add up; one gateway's queue cannot serialize the others.
-
-## 7. `INVALID_FUNCTION_JSON` / `INVALID_FUNCTION_RESPONSE` (HTTP 502)
-
-**Meaning.** aiProxy answered with something this plugin can't parse — the
-deployed function is not the one from this repository, or an older version.
-
-**Fix.** Redeploy `cloudfunctions/aiProxy/` and confirm with
-`tcb fn invoke aiProxy --params '{"action":"ping"}'` — the reply must be
-`{"ok":true,"service":"aiProxy",...}`.
-
-## 8. `TCB_ENV_MISSING` (HTTP 502)
-
-**Meaning.** The function ran without `TCB_ENV`. Inside CloudBase the runtime
-injects it automatically; outside (e.g. a mis-configured web function or
-local `tcb fn run` quirk) it's absent.
-
-**Fix.** Deploy as a normal **Event Function** in CloudBase. Do not manually
-add or edit `TCB_ENV` in the CloudBase console: it is a reserved variable and
-doing so can fail function creation with `Reserved environment variables
-cannot be modified`. If the console already shows `TCB_ENV` on a working
-function, leave it untouched — that is the runtime-injected value. Only set
-`TCB_ENV` yourself when simulating the function locally outside CloudBase.
-
-## 9. Request too large (HTTP 413 `PAYLOAD_TOO_LARGE`, or `INVALID_REQUEST` "Conversation too large" / "Too many messages")
-
-**Meaning.** The conversation is over a size limit. Direct calls (plugin 0.3.0
-and later) take up to about 13 MB per request. In cloud-function mode, plugin 0.2.7 with
-aiProxy 1.2.1 take up to 6 MiB per request (the CloudBase synchronous event
-size) and 10 000 messages. Plugin 0.2.6 and older stop at 512 KiB; aiProxy
-1.2.0 and older stop at 128 messages / 400 000 chars.
-
-**Fix.** Update the plugin and redeploy `cloudfunctions/aiProxy/`. A session
-that is already over the limit cannot compact itself (the compaction request
-carries the same history): start a new session or fork from an earlier
-message.
-
-## 10. Other gateway errors
-
-| Code | Status | What to do |
-| --- | --- | --- |
-| `FUNCTIONS_PARAM_INVALID` | 400 | Upgrade the plugin (request contract changed) |
-| `FUNCTIONS_INVOCATION_FAILED` | 502 | Read the function logs: console → 云函数 → 日志, or `tcb fn log aiProxy` |
-| `FUNCTIONS_MEMORY_LIMIT_EXCEEDED` | 502 | Raise function memory (256 MB is plenty for this code; check for runaway input) |
-| `FUNCTIONS_STATUS_ABNORMAL` | 502 | Function is paused/frozen — check console |
-| `FUNCTIONS_EXCEED_RESOURCE_LIMIT` | 429 | Concurrency headroom exhausted — retry later |
-| anything else | passthrough | The upstream `message` is included; search it in the [CloudBase error-code list](https://docs.cloudbase.net/error-code/service) |
-
-## Quick diagnosis recipe
+## Check the address and key without Magpie
 
 ```bash
-# 1. Do the environment ID, API Key and plan deduction work? (uses a few tokens)
 curl -s "https://YOUR-ENV-ID.api.tcloudbasegateway.com/v1/ai/cloudbase/chat/completions" \
   -H "Authorization: Bearer YOUR-API-KEY" -H "content-type: application/json" \
   -d '{"model":"hy4-flash","messages":[{"role":"user","content":"hi"}]}'
-
-# 2. Cloud-function mode only: does the function answer?
-tcb fn invoke aiProxy --params '{"action":"ping"}'
-
-# 3. What does Magpie think of the plugin?
-magpie plugin --json
-m provider test cloudbase hy4-flash   # inside the sandbox recipe from the README
 ```

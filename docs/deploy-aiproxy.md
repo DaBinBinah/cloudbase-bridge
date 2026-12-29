@@ -1,6 +1,6 @@
 # Deploy aiProxy (detailed guide)
 
-> **Since plugin 0.3.0, chat does not need this function.** The plugin calls the CloudBase AI API directly. This page is only for people who turn on **Chat through the cloud function** or connect their own image provider.
+> **Plugin 0.4.0 no longer uses this function.** Chat calls the CloudBase AI API directly. This page is kept for people who stay on plugin 0.3.0 or earlier.
 
 The canonical, self-contained deployment guide lives with the function:
 **[`cloudfunctions/aiProxy/README.md`](../cloudfunctions/aiProxy/README.md)**

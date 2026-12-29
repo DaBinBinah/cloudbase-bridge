@@ -1,38 +1,18 @@
 #!/usr/bin/env node
 /**
- * check-plugin.mjs — simulates how Magpie loads a plugin (mirroring
- * `bun scripts/check.mjs` from the magpie-community/plugins repo):
- *
- *   1. import the public built entry (dist/plugin.js) the way the plugin host does;
- *   2. assert the module export shape (no stray exported functions);
- *   3. call the plugin function with a minimal OpenCode PluginInput;
- *   4. exercise the `config`, `auth` (methods/loader) and `provider` hooks
- *      end-to-end against an in-process mock of the CloudBase function
- *      gateway (same semantics: 200 body = function return value).
- *
- * Exit code 0 = all checks passed. This is a load/behavior check; it does
- * NOT talk to a real CloudBase environment — run the magpie sandbox
- * commands from the README for that.
+ * check-plugin.mjs — loads the public entry (dist/plugin.js) the way Magpie
+ * does and walks one account through it over real HTTP: sign-in, model list,
+ * a normal and a streamed reply, and a rejected key. The server is an
+ * in-process mock of the CloudBase AI API; nothing leaves this computer.
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import * as pluginModule from "../dist/plugin.js";
 
-const { CloudbaseBridge } = pluginModule;
-const TEST_KEY = "sandbox-key-never-real";
+const KEY = "sandbox-key-never-real";
+const ON = ["hy4-flash", "glm-5.4"];
 let failures = 0;
-
-function ok(label, fn) {
-  try {
-    fn();
-    console.log(`  ✓ ${label}`);
-  } catch (error) {
-    failures += 1;
-    console.error(`  ✗ ${label}\n    ${error?.stack ?? error}`);
-  }
-}
-
-async function okAsync(label, fn) {
+async function ok(label, fn) {
   try {
     await fn();
     console.log(`  ✓ ${label}`);
@@ -42,166 +22,81 @@ async function okAsync(label, fn) {
   }
 }
 
-/** In-process mock of the CloudBase gateway function-invocation endpoint. */
-function startMockGateway() {
-  const server = createServer((req, res) => {
-    let raw = "";
-    req.on("data", (chunk) => (raw += chunk));
-    req.on("end", () => {
-      if (!req.url.startsWith("/v1/functions/aiProxy")) {
-        res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ code: "FUNCTIONS_NOT_FOUND", message: "mock: no such function", requestId: "mock-1" }));
-        return;
-      }
-      if ((req.headers.authorization ?? "") !== `Bearer ${TEST_KEY}`) {
-        res.writeHead(401, { "content-type": "application/json" });
-        res.end(JSON.stringify({ code: "PERMISSION_DENIED", message: "mock: bad key", requestId: "mock-2" }));
-        return;
-      }
-      const event = JSON.parse(raw || "{}");
-      if (event.action === "ping") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            service: "aiProxy",
-            version: "1.3.0",
-            env: "env-mock",
-            models: ["hy4-flash", "hy3", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"],
-          }),
-        );
-        return;
-      }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: "chatcmpl-mock001",
-          object: "chat.completion",
-          created: 1_762_700_000,
-          model: event.model,
-          choices: [{ index: 0, message: { role: "assistant", content: "mock reply: 你好！" }, finish_reason: "stop" }],
-          usage: { prompt_tokens: 4, completion_tokens: 6, total_tokens: 10 },
-        }),
-      );
-    });
+const server = createServer((req, res) => {
+  let raw = "";
+  req.on("data", chunk => (raw += chunk));
+  req.on("end", () => {
+    const json = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    if (req.url !== "/v1/ai/cloudbase/chat/completions") return json(404, { code: "NOT_FOUND", message: req.url });
+    if (req.headers.authorization !== `Bearer ${KEY}`) return json(401, { code: "INVALID_CREDENTIALS", message: "mock: bad key" });
+    const { model, messages, stream } = JSON.parse(raw);
+    if (!ON.includes(model)) return json(403, { code: "AI_MODEL_NOT_SUPPORTED", message: "模型未开启套餐抵扣。" });
+    if (messages.length === 0) return json(400, { error: { code: "400002", message: "messages invalid" } });
+    const base = { id: "c1", created: 1, model };
+    if (!stream) return json(200, { ...base, object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "你好！" }, finish_reason: "stop" }] });
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const [delta, finish_reason] of [[{ role: "assistant", content: "你" }, null], [{ content: "好！" }, null], [{}, "stop"]]) {
+      res.write(`data: ${JSON.stringify({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+    }
+    res.end("data: [DONE]\n\n");
   });
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => resolve(server));
-  });
-}
+});
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
 console.log("check-plugin: loading dist/plugin.js like the plugin host would");
-
-// 1. Module export shape — every exported function is treated as a plugin.
-ok("public module exports only the plugin entry", () => {
-  const keys = Object.keys(pluginModule).sort();
-  assert.deepEqual(keys, ["CloudbaseBridge"]);
-  assert.equal(typeof pluginModule.CloudbaseBridge, "function");
+await ok("public module exports only the plugin entry", () => {
+  assert.deepEqual(Object.keys(pluginModule), ["CloudbaseBridge"]);
 });
 
-// Minimal PluginInput with a log sink.
 const logs = [];
-const input = {
-  client: { app: { log: async (args) => void logs.push(args) } },
-  project: { id: "magpie", worktree: "." },
-  directory: process.cwd(),
-};
+const hooks = await pluginModule.CloudbaseBridge({ client: { app: { log: async entry => void logs.push(entry) } } }, { gatewayBaseUrl: baseUrl });
+const method = hooks.auth.methods[0];
+const answers = { apiUrl: "https://env-mock.api.tcloudbasegateway.com/v1/ai/cloudbase", apiKey: KEY };
+let auth;
+let models;
 
-const hooks = await CloudbaseBridge(input, {});
-console.log("check-plugin: hooks created");
-
-await okAsync("config hook declares the cloudbase provider with the model catalog", async () => {
+await ok("config declares the provider", async () => {
   const cfg = {};
   await hooks.config(cfg);
-  const provider = cfg.provider?.cloudbase;
-  assert.ok(provider, "provider.cloudbase missing");
-  assert.equal(provider.npm, "@ai-sdk/openai-compatible");
-  for (const id of ["hy3", "hy4-preview", "hy4", "hy4-flash"]) {
-    assert.ok(provider.models[id], `model ${id} missing`);
-  }
-  assert.ok(!provider.models.hy4.disabled);
-  assert.equal(provider.models.hy4.tool_call, true);
+  models = cfg.provider.cloudbase.models;
+  assert.equal(cfg.provider.cloudbase.npm, "@ai-sdk/openai-compatible");
+  assert.ok(models["hy4-flash"]);
 });
-
-ok("auth hook shape: provider id, api method, prompts", () => {
-  assert.equal(hooks.auth.provider, "cloudbase");
-  const method = hooks.auth.methods[0];
-  assert.equal(method.type, "api");
-  assert.ok(Array.isArray(method.prompts) && method.prompts.some((p) => p.key === "envId"));
+await ok("sign-in with the API address and the API Key", async () => {
+  for (const prompt of method.prompts) assert.equal(prompt.validate(answers[prompt.key]), undefined);
+  const result = await method.authorize(answers);
+  assert.equal(result.type, "success");
+  auth = { ...result, type: "api" };
 });
-
-// Spin up the mock gateway and run the loader end-to-end through it.
-const server = await startMockGateway();
-const baseUrl = `http://127.0.0.1:${server.address().port}`;
-const hooksLive = await CloudbaseBridge(input, { gatewayBaseUrl: baseUrl, use_cloud_function: true });
-const auth = { type: "api", key: TEST_KEY, metadata: { envId: "env-mock", region: "cn", functionName: "aiProxy" } };
-
-await okAsync("loader returns baseURL + fetch for a signed-in account", async () => {
-  const loaded = await hooksLive.auth.loader(async () => auth);
-  assert.equal(loaded.baseURL, baseUrl);
-  assert.equal(typeof loaded.fetch, "function");
-  const empty = await hooksLive.auth.loader(async () => undefined);
-  assert.deepEqual(empty, {});
+await ok("a wrong key is refused at sign-in", async () => {
+  assert.equal((await method.authorize({ ...answers, apiKey: "wrong" })).type, "failed");
 });
-
-await okAsync("provider.models refines the account model list via ping", async () => {
-  const cfg = {};
-  await hooksLive.config(cfg);
-  const refined = await hooksLive.provider.models({ models: cfg.provider.cloudbase.models }, { auth });
-  assert.deepEqual(Object.keys(refined).sort(), ["hy3", "hy4-flash"]);
-  assert.equal(refined["hy4-flash"].disabled, undefined, "ping-allowed model must not stay disabled");
+await ok("the model list holds what is turned on", async () => {
+  assert.deepEqual(Object.keys(await hooks.provider.models({ models }, { auth })), ON);
 });
-
-await okAsync("end-to-end non-streaming request returns chat.completion JSON", async () => {
-  const loader = await hooksLive.auth.loader(async () => auth);
-  const res = await loader.fetch(`${baseUrl}/v1/chat/completions`, {
-    method: "POST",
-    body: JSON.stringify({ model: "cloudbase/hy3", messages: [{ role: "user", content: "hi" }], stream: false }),
-  });
-  assert.equal(res.status, 200);
-  const payload = await res.json();
-  assert.equal(payload.object, "chat.completion");
-  assert.equal(payload.model, "cloudbase/hy3");
-  assert.equal(payload.choices[0].message.content, "mock reply: 你好！");
+const send = async (body, as = auth) => {
+  const loaded = await hooks.auth.loader(async () => as);
+  return loaded.fetch(`${loaded.baseURL}/chat/completions`, { method: "POST", body: JSON.stringify({ model: "cloudbase/hy4-flash", messages: [{ role: "user", content: "hi" }], ...body }) });
+};
+await ok("normal reply", async () => {
+  const body = await (await send({})).json();
+  assert.equal(body.model, "cloudbase/hy4-flash");
+  assert.equal(body.choices[0].message.content, "你好！");
 });
-
-await okAsync("end-to-end streaming request returns SSE ending with [DONE]", async () => {
-  const loader = await hooksLive.auth.loader(async () => auth);
-  const res = await loader.fetch(`${baseUrl}/v1/chat/completions`, {
-    method: "POST",
-    body: JSON.stringify({ model: "hy3", messages: [{ role: "user", content: "hi" }], stream: true }),
-  });
-  assert.ok((res.headers.get("content-type") ?? "").includes("text/event-stream"));
-  const text = await res.text();
-  assert.ok(text.endsWith("data: [DONE]\n\n"), "stream must end with data: [DONE]");
-  assert.ok(text.includes('"delta":{"role":"assistant"'), "first chunk must carry the assistant role");
+await ok("streamed reply ends with [DONE]", async () => {
+  const res = await send({ stream: true });
+  assert.match(res.headers.get("content-type"), /event-stream/);
+  assert.ok((await res.text()).trimEnd().endsWith("data: [DONE]"));
 });
-
-await okAsync("gateway FUNCTIONS_NOT_FOUND maps to 404 with deploy hint", async () => {
-  const loader = await hooksLive.auth.loader(async () => ({ ...auth, metadata: { ...auth.metadata, functionName: "missingFn" } }));
-  const res = await loader.fetch(`${baseUrl}/v1/chat/completions`, {
-    method: "POST",
-    body: JSON.stringify({ model: "hy3", messages: [{ role: "user", content: "hi" }], stream: false }),
-  });
-  assert.equal(res.status, 404);
-  const payload = await res.json();
-  assert.equal(payload.error.code, "FUNCTIONS_NOT_FOUND");
-  assert.match(payload.error.message, /deploy/i);
+await ok("a rejected key maps to 401, a model that is off to 404", async () => {
+  assert.equal((await send({}, { ...auth, key: "wrong" })).status, 401);
+  assert.equal((await send({ model: "hy4" })).status, 404);
 });
-
-await okAsync("bad API key maps to 401 authentication error", async () => {
-  const loader = await hooksLive.auth.loader(async () => ({ ...auth, key: "wrong-key" }));
-  const res = await loader.fetch(`${baseUrl}/v1/chat/completions`, {
-    method: "POST",
-    body: JSON.stringify({ model: "hy3", messages: [{ role: "user", content: "hi" }], stream: false }),
-  });
-  assert.equal(res.status, 401);
-  const payload = await res.json();
-  assert.equal(payload.error.type, "authentication_error");
+await ok("logs do not contain the key", () => {
+  assert.ok(logs.length > 0 && !JSON.stringify(logs).includes(KEY));
 });
 
 server.close();
-
 console.log(`check-plugin: ${failures === 0 ? "ALL CHECKS PASSED" : `${failures} CHECK(S) FAILED`}`);
-console.log(`(plugin logs captured: ${logs.length} entries, none contain the test key: ${!JSON.stringify(logs).includes(TEST_KEY)})`);
 process.exit(failures === 0 ? 0 : 1);
